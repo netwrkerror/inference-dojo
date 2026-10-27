@@ -28,32 +28,23 @@ class Inputs(TypedDict):
     config: Config
 
 
-# Above this many tokens the router runs as two BF16 GEMMs on a hi/lo split of its FP32 weight,
-# as SGLang's MuseSpark1xRouter.forward_split2 does above 8. Measured on the judge (238e03ebc97440fe):
-# hi/lo is ~14 µs at m=1 and m=8; FP32 is 10.4 µs at m=1 (cuBLAS gemv) but 26.2 µs at m=8.
-ROUTER_FP32_MAX_TOKENS = 1
-
-
 def prepare(weights: Weights) -> dict:
     """Called once, untimed, before any case. Repack the weights as you like."""
     state = dict(weights)
     router = weights["router"]
     hi = router.to(torch.bfloat16)
     lo = (router - hi.float()).to(torch.bfloat16)
-    # [K, N] so torch.mm(x, w) needs no transpose.
-    state["router_hi_t"] = hi.t().contiguous()
-    state["router_lo_t"] = lo.t().contiguous()
+    # [K, 2N] = [hi | lo] side by side: one BF16 GEMM, FP32 out, then add the halves.
+    # At every m this beats FP32 (cuBLAS gemv at m=1 included); see NOTES.md, Gap analysis.
+    state["router_hi_lo"] = torch.cat([hi.t(), lo.t()], dim=1).contiguous()
     return state
 
 
 def kernel_fn(data: Inputs, state: dict) -> torch.Tensor:
     """Return x @ W[:n].T, where W is weights[config["layer"]]: bfloat16, or float32 for the router."""
     x, layer = data["x"], data["config"]["layer"]
-    if layer == "router" and x.shape[0] > ROUTER_FP32_MAX_TOKENS:
-        acc = torch.mm(x, state["router_hi_t"], out_dtype=torch.float32)
-        acc += torch.mm(x, state["router_lo_t"], out_dtype=torch.float32)
-        return acc
-    w = state[layer][: data["config"]["n"]]
-    if w.dtype == torch.float32:
-        return x.float() @ w.T
-    return x @ w.T
+    if layer == "router":
+        n = data["config"]["n"]
+        acc = torch.mm(x, state["router_hi_lo"], out_dtype=torch.float32)
+        return acc[:, :n] + acc[:, n:]
+    return x @ state[layer][: data["config"]["n"]].T
