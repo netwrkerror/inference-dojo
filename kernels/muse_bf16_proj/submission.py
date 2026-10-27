@@ -29,8 +29,9 @@ class Inputs(TypedDict):
 
 
 # Above this many tokens the router runs as two BF16 GEMMs on a hi/lo split of its FP32 weight,
-# as SGLang's MuseSpark1xRouter.forward_split2 does.
-ROUTER_FP32_MAX_TOKENS = 8
+# as SGLang's MuseSpark1xRouter.forward_split2 does above 8. Measured on the judge (238e03ebc97440fe):
+# hi/lo is ~14 µs at m=1 and m=8; FP32 is 10.4 µs at m=1 (cuBLAS gemv) but 26.2 µs at m=8.
+ROUTER_FP32_MAX_TOKENS = 1
 
 
 def prepare(weights: Weights) -> dict:
