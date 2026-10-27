@@ -1,0 +1,19 @@
+# SGLang reference checkout (read-only)
+ref/
+
+# Judge profiles and run artifacts
+**/profiles/
+*.nsys-rep
+*.ncu-rep
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# macOS / editors
+.DS_Store
+.vscode/
+
+# docs
+NOTES.md
