@@ -28,14 +28,31 @@ class Inputs(TypedDict):
     config: Config
 
 
-def prepare(weights: Weights) -> Weights:
+# Above this many tokens the router runs as two BF16 GEMMs on a hi/lo split of its FP32 weight,
+# as SGLang's MuseSpark1xRouter.forward_split2 does.
+ROUTER_FP32_MAX_TOKENS = 8
+
+
+def prepare(weights: Weights) -> dict:
     """Called once, untimed, before any case. Repack the weights as you like."""
-    return weights
+    state = dict(weights)
+    router = weights["router"]
+    hi = router.to(torch.bfloat16)
+    lo = (router - hi.float()).to(torch.bfloat16)
+    # [K, N] so torch.mm(x, w) needs no transpose.
+    state["router_hi_t"] = hi.t().contiguous()
+    state["router_lo_t"] = lo.t().contiguous()
+    return state
 
 
-def kernel_fn(data: Inputs, weights: Weights) -> torch.Tensor:
+def kernel_fn(data: Inputs, state: dict) -> torch.Tensor:
     """Return x @ W[:n].T, where W is weights[config["layer"]]: bfloat16, or float32 for the router."""
-    w = weights[data["config"]["layer"]][: data["config"]["n"]]
+    x, layer = data["x"], data["config"]["layer"]
+    if layer == "router" and x.shape[0] > ROUTER_FP32_MAX_TOKENS:
+        acc = torch.mm(x, state["router_hi_t"], out_dtype=torch.float32)
+        acc += torch.mm(x, state["router_lo_t"], out_dtype=torch.float32)
+        return acc
+    w = state[layer][: data["config"]["n"]]
     if w.dtype == torch.float32:
-        return data["x"].float() @ w.T
-    return data["x"] @ w.T
+        return x.float() @ w.T
+    return x @ w.T
