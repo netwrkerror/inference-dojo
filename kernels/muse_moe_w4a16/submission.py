@@ -78,7 +78,7 @@ POST_NORM_EPS = 1e-8
 CPP_DECL = r"""
 void moe_gemm(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W,
               torch::Tensor S, torch::Tensor alpha, torch::Tensor out, torch::Tensor ss,
-              torch::Tensor nw, int64_t local_start);
+              torch::Tensor nw, int64_t local_start, int64_t layout);
 void moe_finalize(torch::Tensor y, torch::Tensor ss, torch::Tensor ids, torch::Tensor tw,
                   torch::Tensor nw, torch::Tensor out, int64_t local_start);
 std::vector<int64_t> moe_attrs(int64_t mode, int64_t cfg);
@@ -113,6 +113,7 @@ struct Params {
   const __nv_bfloat16* nw;     // [4096] bf16(1 + post_norm_w)
   int M;
   int local_start;
+  int layout;                  // 0: tile-major [e][mt][k64][..]; 1: stage-major [e][k256][mt][..]
 };
 
 // WT warps own disjoint row tiles (MTW m16 tiles each); KS warps split each stage's 4 K-chunks
@@ -262,14 +263,23 @@ __global__ void __launch_bounds__(WT * KS * 32) moe_gemm_kernel(const Params p) 
     uint8_t* sst = st + C::W_STAGE;
     uint8_t* xst = sst + C::S_STAGE;
     const int mt0 = cu.tile * C::TILE_MT;
-    const size_t tbase = (size_t)cu.e * C::MT + mt0;
-    for (int q = tid; q < C::TILE_MT * 128; q += NTH) {
-      const int mi = q >> 7, r = q & 127;
-      cp_async16(smem_u32(st + q * 16), p.W + ((tbase + mi) * 64 + cu.k * 4) * 32 + r, 16);
-    }
-    for (int q = tid; q < C::TILE_MT * 16; q += NTH) {
-      const int mi = q >> 4, r = q & 15;
-      cp_async16(smem_u32(sst + q * 16), p.S + ((tbase + mi) * 64 + cu.k * 4) * 64 + r * 16, 16);
+    if (p.layout == 0) {
+      const size_t tbase = (size_t)cu.e * C::MT + mt0;
+      for (int q = tid; q < C::TILE_MT * 128; q += NTH) {
+        const int mi = q >> 7, r = q & 127;
+        cp_async16(smem_u32(st + q * 16), p.W + ((tbase + mi) * 64 + cu.k * 4) * 32 + r, 16);
+      }
+      for (int q = tid; q < C::TILE_MT * 16; q += NTH) {
+        const int mi = q >> 4, r = q & 15;
+        cp_async16(smem_u32(sst + q * 16), p.S + ((tbase + mi) * 64 + cu.k * 4) * 64 + r * 16, 16);
+      }
+    } else {
+      // stage-major: this stage's TILE_MT tiles are one contiguous run (2 KB weights, 256 B scales each)
+      const size_t sbase = ((size_t)cu.e * NK + cu.k) * C::MT + mt0;
+      const uint4* wsrc = p.W + sbase * 128;
+      const uint8_t* ssrc = p.S + sbase * 256;
+      for (int q = tid; q < C::TILE_MT * 128; q += NTH) cp_async16(smem_u32(st + q * 16), wsrc + q, 16);
+      for (int q = tid; q < C::TILE_MT * 16; q += NTH) cp_async16(smem_u32(sst + q * 16), ssrc + q * 16, 16);
     }
     const int base = cu.ch * NT;
     const int valid = min(NT, cu.c - base);
@@ -561,7 +571,7 @@ std::vector<int64_t> attrs_t() {
 
 void moe_gemm(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W,
               torch::Tensor S, torch::Tensor alpha, torch::Tensor out, torch::Tensor ss,
-              torch::Tensor nw, int64_t local_start) {
+              torch::Tensor nw, int64_t local_start, int64_t layout) {
   moe::Params p;
   p.B = reinterpret_cast<const uint8_t*>(B.data_ptr());
   p.ids = ids.data_ptr<int>();
@@ -573,6 +583,7 @@ void moe_gemm(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, tor
   p.nw = reinterpret_cast<const __nv_bfloat16*>(nw.data_ptr());
   p.M = (int)ids.size(0);
   p.local_start = (int)local_start;
+  p.layout = (int)layout;
   cudaStream_t st = at::cuda::getCurrentCUDAStream();
   TORCH_CHECK(mode == 1 || mode == 2, "moe_gemm: bad mode ", mode);
   switch ((int)cfg) {
@@ -623,6 +634,7 @@ CFGS = {
     8: (4, 2, 32, 5, 1, 1),
 }
 N_CFGS = len(CFGS)
+ALL_CFGS = list(CFGS) + [10 + c for c in CFGS]   # layout 0 and layout 1 (stage-major)
 
 
 def _cfg_smem(c, m):
@@ -635,6 +647,7 @@ def _cfg_smem(c, m):
 
 # max M per cfg so that the per-CTA pair list fits in shared memory (cap 2048)
 CFG_MAX_M = {c: max(m for m in range(1, 2049) if _cfg_smem(c, m) <= 232448) for c in CFGS}
+CFG_MAX_M.update({10 + c: CFG_MAX_M[c] for c in CFGS})
 
 # Nibble placement inside each 32-bit word (see dequant in the kernel): element i of the
 # 8 a lane needs for one m16k16 fragment, i = p*4 + h*2 + e.
@@ -690,16 +703,24 @@ def _custom_prepare(weights, start, count):
         s13p[j] = _pack_scales(_gateup_rows(weights["w13_sf"][e].view(torch.uint8)))
         w2p[j] = _pack_codes(weights["w2"][e])
         s2p[j] = _pack_scales(weights["w2_sf"][e].view(torch.uint8))
+    # stage-major copies: [e][k256 (16)][mt][4 x 64-K chunk] so concurrent CTAs at one stage read contiguously
+    w13s = w13p.view(count, 512, 16, 512).transpose(1, 2).contiguous().view(count, -1)
+    s13s = s13p.view(count, 512, 16, 256).transpose(1, 2).contiguous().view(count, -1)
+    w2s = w2p.view(count, 256, 16, 512).transpose(1, 2).contiguous().view(count, -1)
+    s2s = s2p.view(count, 256, 16, 256).transpose(1, 2).contiguous().view(count, -1)
+    a13 = (weights["w13_gs"][sl].float() * 256.0).contiguous()
+    a2 = (weights["w2_gs"][sl].float() * 256.0).contiguous()
     return {
-        "w13": w13p, "s13": s13p, "w2": w2p, "s2": s2p,
-        "a13": (weights["w13_gs"][sl].float() * 256.0).contiguous(),
-        "a2": (weights["w2_gs"][sl].float() * 256.0).contiguous(),
+        0: {"w13": w13p, "s13": s13p, "w2": w2p, "s2": s2p, "a13": a13, "a2": a2},
+        1: {"w13": w13s, "s13": s13s, "w2": w2s, "s2": s2s, "a13": a13, "a2": a2},
     }
 
 
 def _custom_fn(data, state, cfg, stop=3):
+    """cfg = layout * 10 + config id."""
     ext = state["ext"]
-    cb = state["custom"]
+    layout, cfg = divmod(cfg, 10)
+    cb = state["custom"][layout]
     x = data["hidden_states"]
     if not x.is_contiguous():
         x = x.contiguous()
@@ -716,9 +737,9 @@ def _custom_fn(data, state, cfg, stop=3):
     ss = torch.empty((m * TOP_K,), dtype=torch.float32, device=x.device)
     out = torch.empty((m, H), dtype=torch.bfloat16, device=x.device)
     nw = state["norm_w"]
-    ext.moe_gemm(1, cfg, x, ids, cb["w13"], cb["s13"], cb["a13"], inter, ss, nw, ls)
+    ext.moe_gemm(1, cfg, x, ids, cb["w13"], cb["s13"], cb["a13"], inter, ss, nw, ls, layout)
     if stop >= 2:
-        ext.moe_gemm(2, cfg, inter, ids, cb["w2"], cb["s2"], cb["a2"], ybuf, ss, nw, ls)
+        ext.moe_gemm(2, cfg, inter, ids, cb["w2"], cb["s2"], cb["a2"], ybuf, ss, nw, ls, layout)
     if stop >= 3:
         ext.moe_finalize(ybuf, ss, ids, tw, nw, out, ls)
     return out
@@ -817,7 +838,7 @@ def prepare(weights):
         t1 = time.time()
         from torch.utils.cpp_extension import load_inline
         state["ext"] = load_inline(
-            name="moe_w4a16_v4", cpp_sources=CPP_DECL, cuda_sources=CUDA_SRC,
+            name="moe_w4a16_v5", cpp_sources=CPP_DECL, cuda_sources=CUDA_SRC,
             functions=["moe_gemm", "moe_finalize", "moe_attrs"],
             extra_cuda_cflags=["-O3", "-std=c++20", "-gencode=arch=compute_90a,code=sm_90a", "-lineinfo"],
             verbose=False)
@@ -833,7 +854,7 @@ def prepare(weights):
     if state["custom_ok"]:
         try:
             t1 = time.time()
-            state["good"] = _validate(weights, state, cfgs=range(N_CFGS))
+            state["good"] = _validate(weights, state, cfgs=ALL_CFGS)
             state["custom_ok"] = len(state["good"]) > 0
             print(f"[prep] validated {time.time() - t1:.1f}s", flush=True)
         except Exception as exc:  # noqa: BLE001
@@ -1019,6 +1040,8 @@ def _time_graph(fn, data, flush, reps=25):
 def _sweep(weights, state):
     if state["custom_ok"]:
         for c in CFGS:
+            if c not in (0, 1, 3, 5, 7):
+                continue
             a1 = state["ext"].moe_attrs(1, c)
             a2 = state["ext"].moe_attrs(2, c)
             print(f"[attrs] c{c} {CFGS[c]} maxM={CFG_MAX_M[c]} g1 regs={a1[0]} local={a1[1]} | "
@@ -1045,8 +1068,8 @@ def _sweep(weights, state):
             res["m16"] = _time_graph(lambda d: _base_fn(d, state, bsm=16), data, flush)
         res["ship"] = _time_graph(lambda d: kernel_fn(d, state), data, flush)
         if state["custom_ok"]:
-            for c in range(N_CFGS):
-                if bs > CFG_MAX_M[c]:
+            for c in ALL_CFGS:
+                if bs > CFG_MAX_M[c] or c % 10 in (2, 4, 6, 8) or c not in state["good"]:
                     continue
                 res[f"c{c}"] = _time_graph(lambda d, c=c: _custom_fn(d, state, c), data, flush)
             best = min((k for k in res if k.startswith("c")), key=lambda k: res[k])
