@@ -52,10 +52,11 @@ SKINNY_CONFIGS = {
     "unpool_slice": dict(n=1024, k=4096, n_tile=64, split_k=8, cluster=8, max_m=16, planes=1, out_bf16=True),
     # qkv_gate (37.7 MB) on the streaming variant: 32 N-tiles of 72 x 4 K-splits = 128 CTAs, ~295 KB each,
     # one 4-CTA cluster per N-tile.
-    "qkv": dict(n=2304, k=8192, n_tile=72, split_k=4, cluster=4, max_m=32, planes=1, out_bf16=True),
+    # max_m 16 so x (66 KB) and the 4-stage weight ring (147 KB) fit in 227 KB of shared memory.
+    "qkv": dict(n=2304, k=8192, n_tile=72, split_k=4, cluster=4, max_m=16, planes=1, out_bf16=True),
 }
 SKINNY_PREFIXES = {"router": "ROUTER", "router_small": "ROUTER_SMALL", "unpool_slice": "UNPOOL_SLICE", "qkv": "QKV"}
-QKV_SKINNY_MAX_M = 32
+QKV_SKINNY_MAX_M = 16
 # Router: m <= ROUTER_SMALL_MAX_M on router_small, then the cluster version up to ROUTER_SKINNY_MAX_M,
 # then the [hi|lo] cuBLAS GEMM.
 ROUTER_SMALL_MAX_M = 8
@@ -87,6 +88,10 @@ __device__ __forceinline__ void cp_async_16(void* smem, const void* gmem, bool v
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_all;\n" ::: "memory"); }
+template <int kPending>
+__device__ __forceinline__ void cp_async_wait_group() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(kPending) : "memory");
+}
 
 // w: [n_tile][split][warp][load][lane] uint4. Planes=2: one k16 step per uint4 = {hi b0, hi b1, lo b0, lo b1}.
 // Planes=1: two k16 steps per uint4 = {b0(s), b1(s), b0(s+1), b1(s+1)}.
@@ -227,10 +232,12 @@ skinny_kernel(const uint32_t* __restrict__ x, const uint4* __restrict__ w, void*
 }
 
 // Streaming variant for weights too large to hold in registers (one BF16 plane, BF16 out). Each CTA's
-// weights arrive in rounds of kRoundLoads uint4 per thread through kDepth register buffers; round r+kDepth-1
-// is issued *before* round r's math, so kDepth-1 rounds stay in flight continuously. (Refilling after the
-// math left latency gaps: 92c3d27b7ff24100.) x for the CTA's whole K range sits in dynamic shared memory.
-// One cluster spans the K-splits of an N-tile (kCluster == kSplitK): the DSMEM reduce writes the output.
+// weights arrive in rounds of kRoundLoads uint4 per thread through a kDepth-stage cp.async ring in shared
+// memory, so up to kDepth rounds are in flight whatever the compiler does with registers (register
+// prefetching was sunk to the uses: 106 regs in fbf7e645654f4cf2). Each thread copies and reads only its
+// own ring slots, so cp.async.wait_group alone orders them. x for the CTA's K range also sits in dynamic
+// shared memory. One cluster spans the K-splits of an N-tile (kCluster == kSplitK): the DSMEM reduce
+// writes the output.
 template <int kN, int kK, int kNTile, int kSplitK, int kMaxM, int kRoundLoads, int kDepth>
 __global__ void __launch_bounds__(kNTile / 8 * 32, 1)
 skinny_stream_kernel(const uint32_t* __restrict__ x, const uint4* __restrict__ w, __nv_bfloat16* __restrict__ out,
@@ -272,28 +279,31 @@ skinny_stream_kernel(const uint32_t* __restrict__ x, const uint4* __restrict__ w
   cp_async_commit();
 
   const uint4* w_warp = w + ((static_cast<size_t>(n_tile) * kSplitK + split) * kWarps + warp) * kLoads * 32;
-  uint4 buf[kDepth][kRoundLoads];
+  // Ring after x: [stage][load][thread] uint4, conflict-free 16 B per thread.
+  uint4* ring = reinterpret_cast<uint4*>(xs + kMaxM * kXStride);
+  auto issue_round = [&](int rd) {
 #pragma unroll
-  for (int b = 0; b < kDepth - 1; ++b)
+    for (int i = 0; i < kRoundLoads; ++i)
+      cp_async_16(ring + ((rd % kDepth) * kRoundLoads + i) * kThreads + threadIdx.x,
+                  w_warp + (rd * kRoundLoads + i) * 32 + lane, true);
+  };
 #pragma unroll
-    for (int i = 0; i < kRoundLoads; ++i) buf[b][i] = __ldg(w_warp + (b * kRoundLoads + i) * 32 + lane);
-
-  cp_async_wait_all();
-  __syncthreads();
+  for (int rd = 0; rd < kDepth; ++rd) {
+    issue_round(rd);
+    cp_async_commit();
+  }
 
   float acc[kMTiles][2][4] = {};
 #pragma unroll
   for (int rd = 0; rd < kRounds; ++rd) {
-    // Refill the buffer round rd-1 used, with round rd+kDepth-1, before this round's math.
-    if (rd + kDepth - 1 < kRounds) {
-#pragma unroll
-      for (int i = 0; i < kRoundLoads; ++i)
-        buf[(rd + kDepth - 1) % kDepth][i] = __ldg(w_warp + ((rd + kDepth - 1) * kRoundLoads + i) * 32 + lane);
-    }
+    // Groups so far: x, then rounds 0..rd+kDepth-1; leaving the newest kDepth-1 pending means x and round rd
+    // have landed (for this thread).
+    cp_async_wait_group<kDepth - 1>();
+    if (rd == 0) __syncthreads();  // x was staged by every thread
 #pragma unroll
     for (int j = 0; j < 2 * kRoundLoads; ++j) {
       const int s = rd * 2 * kRoundLoads + j;
-      const uint4 v = buf[rd % kDepth][j / 2];
+      const uint4 v = ring[((rd % kDepth) * kRoundLoads + j / 2) * kThreads + threadIdx.x];
       const uint32_t b0 = (j & 1) ? v.z : v.x;
       const uint32_t b1 = (j & 1) ? v.w : v.y;
 #pragma unroll
@@ -305,6 +315,10 @@ skinny_stream_kernel(const uint32_t* __restrict__ x, const uint4* __restrict__ w
         }
       }
     }
+    // Refill this slot with round rd+kDepth; its old contents are already in the mma operands. An empty
+    // group past the last round keeps the wait_group count uniform.
+    if (rd + kDepth < kRounds) issue_round(rd + kDepth);
+    cp_async_commit();
   }
 
   const int col = warp * 8 + 2 * t;
@@ -392,7 +406,8 @@ void skinny_kernel_attrs(int* out) {
 
 void launch_skinny_qkv(const void* x, const void* w, void* out, int m, cudaStream_t stream) {
   auto kernel = QKV_STREAM_KERNEL;
-  constexpr int smem = QKV_MAX_M * (QKV_K / QKV_SPLIT_K / 2 + 4) * 4;
+  // x [QKV_MAX_M][K/split/2 + 4] u32, then the ring: 4 stages x 8 uint4 x threads.
+  constexpr int smem = QKV_MAX_M * (QKV_K / QKV_SPLIT_K / 2 + 4) * 4 + 4 * 8 * (QKV_N_TILE / 8 * 32) * 16;
   static bool configured = false;  // a function attribute, set once before the first (eager) launch
   if (!configured) {
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -866,7 +881,7 @@ def prepare(weights: Weights) -> dict:
     _validate_graph(lambda x: _unpool_slice_skinny(x, state), unpool_slice, (1, 5, 8),
                     SKINNY_CONFIGS["unpool_slice"]["k"], tol=5e-3, probe_tol=1e-3, what="unpool slice skinny")
     state["qkv_packed"] = _pack_skinny([weights["qkv_gate"]], SKINNY_CONFIGS["qkv"])
-    _validate_graph(lambda x: _qkv_skinny(x, state), weights["qkv_gate"], (1, 7, 8, 16, 17, 32),
+    _validate_graph(lambda x: _qkv_skinny(x, state), weights["qkv_gate"], (1, 7, 8, 16),
                     SKINNY_CONFIGS["qkv"]["k"], tol=5e-3, probe_tol=1e-3, what="qkv skinny")
     # cuBLAS on a [K, N] copy is 1.0-1.7 us faster than on [N, K] for the pooler at every m (bb5939a16508415b).
     state["pooler_kn"] = weights["pooler"].t().contiguous()
