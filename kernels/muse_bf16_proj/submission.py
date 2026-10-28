@@ -50,8 +50,12 @@ SKINNY_CONFIGS = {
     "router_small": dict(n=256, k=8192, n_tile=64, split_k=32, cluster=1, max_m=16, planes=2, out_bf16=False),
     # Unpooler's first 1024 rows (m<=8): 16 N-tiles x 8 K-splits = 128 CTAs; one cluster per N-tile.
     "unpool_slice": dict(n=1024, k=4096, n_tile=64, split_k=8, cluster=8, max_m=16, planes=1, out_bf16=True),
+    # qkv_gate (37.7 MB) on the streaming variant: 32 N-tiles of 72 x 4 K-splits = 128 CTAs, ~295 KB each,
+    # one 4-CTA cluster per N-tile.
+    "qkv": dict(n=2304, k=8192, n_tile=72, split_k=4, cluster=4, max_m=32, planes=1, out_bf16=True),
 }
-SKINNY_PREFIXES = {"router": "ROUTER", "router_small": "ROUTER_SMALL", "unpool_slice": "UNPOOL_SLICE"}
+SKINNY_PREFIXES = {"router": "ROUTER", "router_small": "ROUTER_SMALL", "unpool_slice": "UNPOOL_SLICE", "qkv": "QKV"}
+QKV_SKINNY_MAX_M = 32
 # Router: m <= ROUTER_SMALL_MAX_M on router_small, then the cluster version up to ROUTER_SKINNY_MAX_M,
 # then the [hi|lo] cuBLAS GEMM.
 ROUTER_SMALL_MAX_M = 8
@@ -75,6 +79,14 @@ __device__ __forceinline__ void mma_bf16_16816(float* c, uint32_t a0, uint32_t a
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+
+// 16 B global->shared async copy; valid=false writes 16 zero bytes without reading global memory.
+__device__ __forceinline__ void cp_async_16(void* smem, const void* gmem, bool valid) {
+  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_all;\n" ::: "memory"); }
 
 // w: [n_tile][split][warp][load][lane] uint4. Planes=2: one k16 step per uint4 = {hi b0, hi b1, lo b0, lo b1}.
 // Planes=1: two k16 steps per uint4 = {b0(s), b1(s), b0(s+1), b1(s+1)}.
@@ -214,6 +226,114 @@ skinny_kernel(const uint32_t* __restrict__ x, const uint4* __restrict__ w, void*
   }
 }
 
+// Streaming variant for weights too large to hold in registers (one BF16 plane, BF16 out). Each CTA's
+// weights arrive in rounds of kRoundLoads uint4 per thread through two register buffers, so rounds r+1 and
+// r+2 are in flight while round r computes. x for the CTA's whole K range sits in dynamic shared memory.
+// One cluster spans the K-splits of an N-tile (kCluster == kSplitK): the DSMEM reduce writes the output.
+template <int kN, int kK, int kNTile, int kSplitK, int kMaxM, int kRoundLoads>
+__global__ void __launch_bounds__(kNTile / 8 * 32, 1)
+skinny_stream_kernel(const uint32_t* __restrict__ x, const uint4* __restrict__ w, __nv_bfloat16* __restrict__ out,
+                     int m) {
+  constexpr int kWarps = kNTile / 8;
+  constexpr int kThreads = kWarps * 32;
+  constexpr int kChunk = kK / kSplitK;
+  constexpr int kSteps = kChunk / 16;
+  constexpr int kLoads = kSteps / 2;
+  constexpr int kRounds = kLoads / kRoundLoads;
+  constexpr int kXRow = kChunk / 2;
+  constexpr int kXStride = kXRow + 4;
+  constexpr int kMTiles = kMaxM / 16;
+  static_assert(kLoads % kRoundLoads == 0 && kRounds >= 2 && kMaxM % 16 == 0);
+
+  extern __shared__ uint32_t xs[];  // [kMaxM][kXStride]
+  __shared__ float pbuf[kMaxM * kNTile];
+  cg::cluster_group cluster = cg::this_cluster();
+  const int split = blockIdx.x;
+  const int n_tile = blockIdx.y;
+  const int rank = static_cast<int>(cluster.block_rank());
+  const int warp = threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int m_tiles = (m + 15) / 16;
+
+  // x first, as async 16 B copies (zero-filled for rows >= m): a plain load->store loop serializes every
+  // iteration behind the weight stream (604d485b01b94e1b). One wait before the math.
+  static_assert((kXStride * 4) % 16 == 0 && kXRow % 4 == 0);
+  constexpr int kXVecs = kXRow / 4;
+  const size_t x_col0 = static_cast<size_t>(split) * kXRow;
+  for (int i = threadIdx.x; i < m_tiles * 16 * kXVecs; i += kThreads) {
+    const int r = i / kXVecs;
+    const int c = (i - r * kXVecs) * 4;
+    const uint32_t* src = x + static_cast<size_t>(r < m ? r : 0) * (kK / 2) + x_col0 + c;
+    cp_async_16(xs + r * kXStride + c, src, r < m);
+  }
+  cp_async_commit();
+
+  const uint4* w_warp = w + ((static_cast<size_t>(n_tile) * kSplitK + split) * kWarps + warp) * kLoads * 32;
+  uint4 buf[2][kRoundLoads];
+#pragma unroll
+  for (int b = 0; b < 2; ++b)
+#pragma unroll
+    for (int i = 0; i < kRoundLoads; ++i) buf[b][i] = __ldg(w_warp + (b * kRoundLoads + i) * 32 + lane);
+
+  cp_async_wait_all();
+  __syncthreads();
+
+  float acc[kMTiles][2][4] = {};
+#pragma unroll
+  for (int rd = 0; rd < kRounds; ++rd) {
+#pragma unroll
+    for (int j = 0; j < 2 * kRoundLoads; ++j) {
+      const int s = rd * 2 * kRoundLoads + j;
+      const uint4 v = buf[rd & 1][j / 2];
+      const uint32_t b0 = (j & 1) ? v.z : v.x;
+      const uint32_t b1 = (j & 1) ? v.w : v.y;
+#pragma unroll
+      for (int mt = 0; mt < kMTiles; ++mt) {
+        if (mt < m_tiles) {
+          const uint32_t* r0 = xs + (mt * 16 + g) * kXStride + s * 8;
+          const uint32_t* r1 = r0 + 8 * kXStride;
+          mma_bf16_16816(acc[mt][j & 1], r0[t], r1[t], r0[t + 4], r1[t + 4], b0, b1);
+        }
+      }
+    }
+    if (rd + 2 < kRounds) {
+#pragma unroll
+      for (int i = 0; i < kRoundLoads; ++i)
+        buf[rd & 1][i] = __ldg(w_warp + ((rd + 2) * kRoundLoads + i) * 32 + lane);
+    }
+  }
+
+  const int col = warp * 8 + 2 * t;
+#pragma unroll
+  for (int mt = 0; mt < kMTiles; ++mt) {
+    const int r = mt * 16 + g;
+    if (r < m)
+      *reinterpret_cast<float2*>(pbuf + r * kNTile + col) =
+          make_float2(acc[mt][0][0] + acc[mt][1][0], acc[mt][0][1] + acc[mt][1][1]);
+    if (r + 8 < m)
+      *reinterpret_cast<float2*>(pbuf + (r + 8) * kNTile + col) =
+          make_float2(acc[mt][0][2] + acc[mt][1][2], acc[mt][0][3] + acc[mt][1][3]);
+  }
+  cluster.sync();
+  const int total = m * kNTile;
+  const int per_rank = (total + kSplitK - 1) / kSplitK;
+  const int beg = rank * per_rank;
+  const int end = min(total, beg + per_rank);
+  for (int i = beg + threadIdx.x; i < end; i += kThreads) {
+    float v[kSplitK];
+#pragma unroll
+    for (int p = 0; p < kSplitK; ++p) v[p] = cluster.map_shared_rank(pbuf, p)[i];
+    float sum = 0.f;
+#pragma unroll
+    for (int p = 0; p < kSplitK; ++p) sum += v[p];
+    out[static_cast<size_t>(i / kNTile) * kN + n_tile * kNTile + i % kNTile] = __float2bfloat16_rn(sum);
+  }
+  // Peers' shared memory must stay alive until every rank has finished reading it.
+  cluster.sync();
+}
+
 template <int kN, int kK, int kNTile, int kSplitK, int kCluster, int kMaxM, int kPlanes, bool kOutBF16>
 static void launch_skinny(const void* x, const void* w, void* out, float* partials, int* counters, int m,
                           cudaStream_t stream) {
@@ -250,6 +370,45 @@ void launch_skinny_unpool_slice(const void* x, const void* w, void* out, float* 
   launch_skinny<UNPOOL_SLICE_N, UNPOOL_SLICE_K, UNPOOL_SLICE_N_TILE, UNPOOL_SLICE_SPLIT_K, UNPOOL_SLICE_CLUSTER,
                 UNPOOL_SLICE_MAX_M, 1, true>(x, w, out, partials, counters, m, stream);
 }
+
+// Registers, local (spill) bytes and static smem of the qkv streaming kernel, then the router kernel.
+void skinny_kernel_attrs(int* out) {
+  cudaFuncAttributes a;
+  cudaFuncGetAttributes(&a, skinny_stream_kernel<QKV_N, QKV_K, QKV_N_TILE, QKV_SPLIT_K, QKV_MAX_M, 16>);
+  out[0] = a.numRegs;
+  out[1] = static_cast<int>(a.localSizeBytes);
+  out[2] = static_cast<int>(a.sharedSizeBytes);
+  cudaFuncGetAttributes(
+      &a, skinny_kernel<ROUTER_N, ROUTER_K, ROUTER_N_TILE, ROUTER_SPLIT_K, ROUTER_CLUSTER, ROUTER_MAX_M, 2, false>);
+  out[3] = a.numRegs;
+  out[4] = static_cast<int>(a.localSizeBytes);
+  out[5] = static_cast<int>(a.sharedSizeBytes);
+}
+
+void launch_skinny_qkv(const void* x, const void* w, void* out, int m, cudaStream_t stream) {
+  constexpr int kRoundLoads = 16;
+  auto kernel = skinny_stream_kernel<QKV_N, QKV_K, QKV_N_TILE, QKV_SPLIT_K, QKV_MAX_M, kRoundLoads>;
+  constexpr int smem = QKV_MAX_M * (QKV_K / QKV_SPLIT_K / 2 + 4) * 4;
+  static bool configured = false;  // a function attribute, set once before the first (eager) launch
+  if (!configured) {
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    configured = true;
+  }
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(QKV_SPLIT_K, QKV_N / QKV_N_TILE, 1);
+  cfg.blockDim = dim3(QKV_N_TILE / 8 * 32, 1, 1);
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeClusterDimension;
+  attr[0].val.clusterDim.x = QKV_SPLIT_K;
+  attr[0].val.clusterDim.y = 1;
+  attr[0].val.clusterDim.z = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  cudaLaunchKernelEx(&cfg, kernel, static_cast<const uint32_t*>(x), static_cast<const uint4*>(w),
+                     static_cast<__nv_bfloat16*>(out), m);
+}
 """
 
 SKINNY_CPP = r"""
@@ -261,6 +420,14 @@ void launch_skinny_router_small(const void* x, const void* w, void* out, float* 
                                 cudaStream_t stream);
 void launch_skinny_unpool_slice(const void* x, const void* w, void* out, float* partials, int* counters, int m,
                                 cudaStream_t stream);
+void launch_skinny_qkv(const void* x, const void* w, void* out, int m, cudaStream_t stream);
+void skinny_kernel_attrs(int* out);
+
+std::vector<int64_t> skinny_attrs() {
+  int a[6] = {};
+  skinny_kernel_attrs(a);
+  return std::vector<int64_t>(a, a + 6);
+}
 
 static void check_x(const torch::Tensor& x, int64_t max_m, int64_t k) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.is_contiguous() && x.dim() == 2);
@@ -280,6 +447,14 @@ torch::Tensor skinny_router_small(torch::Tensor x, torch::Tensor w, torch::Tenso
   auto out = torch::empty({x.size(0), ROUTER_SMALL_N}, x.options().dtype(torch::kFloat32));
   launch_skinny_router_small(x.data_ptr(), w.data_ptr(), out.data_ptr(), partials.data_ptr<float>(),
                              counters.data_ptr<int>(), static_cast<int>(x.size(0)), at::cuda::getCurrentCUDAStream());
+  return out;
+}
+
+torch::Tensor skinny_qkv(torch::Tensor x, torch::Tensor w) {
+  check_x(x, QKV_MAX_M, QKV_K);
+  auto out = torch::empty({x.size(0), QKV_N}, x.options());
+  launch_skinny_qkv(x.data_ptr(), w.data_ptr(), out.data_ptr(), static_cast<int>(x.size(0)),
+                    at::cuda::getCurrentCUDAStream());
   return out;
 }
 
@@ -309,10 +484,14 @@ def _build_skinny_module():
     t0 = time.perf_counter()
     mod = cpp_extension.load_inline(
         name=f"muse_skinny_{tag}", cpp_sources=SKINNY_CPP, cuda_sources=SKINNY_CUDA,
-        functions=["skinny_router", "skinny_router_small", "skinny_unpool_slice"], extra_cflags=["-O3", *defines],
+        functions=["skinny_router", "skinny_router_small", "skinny_unpool_slice", "skinny_qkv", "skinny_attrs"],
+        extra_cflags=["-O3", *defines],
         extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "-Xptxas", "-v", *defines],
         verbose=False)
     print(f"[skinny] load_inline build {time.perf_counter() - t0:.1f} s", flush=True)
+    a = mod.skinny_attrs()
+    print(f"[skinny] qkv stream kernel: {a[0]} regs, {a[1]} B local (spills), {a[2]} B static smem; "
+          f"router kernel: {a[3]} regs, {a[4]} B local, {a[5]} B static smem", flush=True)
     return mod
 
 
@@ -343,6 +522,10 @@ def _router_skinny(x: torch.Tensor, state: dict) -> torch.Tensor:
 
 def _router_small_skinny(x: torch.Tensor, state: dict) -> torch.Tensor:
     return state["skinny_mod"].skinny_router_small(x, state["router_packed"], *state["router_small_ws"])
+
+
+def _qkv_skinny(x: torch.Tensor, state: dict) -> torch.Tensor:
+    return state["skinny_mod"].skinny_qkv(x, state["qkv_packed"])
 
 
 def _unpool_slice_skinny(x: torch.Tensor, state: dict) -> torch.Tensor:
@@ -678,6 +861,9 @@ def prepare(weights: Weights) -> dict:
     state["unpool_slice_ws"] = _skinny_workspace(SKINNY_CONFIGS["unpool_slice"])
     _validate_graph(lambda x: _unpool_slice_skinny(x, state), unpool_slice, (1, 5, 8),
                     SKINNY_CONFIGS["unpool_slice"]["k"], tol=5e-3, probe_tol=1e-3, what="unpool slice skinny")
+    state["qkv_packed"] = _pack_skinny([weights["qkv_gate"]], SKINNY_CONFIGS["qkv"])
+    _validate_graph(lambda x: _qkv_skinny(x, state), weights["qkv_gate"], (1, 7, 8, 16, 17, 32),
+                    SKINNY_CONFIGS["qkv"]["k"], tol=5e-3, probe_tol=1e-3, what="qkv skinny")
     # cuBLAS on a [K, N] copy is 1.0-1.7 us faster than on [N, K] for the pooler at every m (bb5939a16508415b).
     state["pooler_kn"] = weights["pooler"].t().contiguous()
     t0 = time.perf_counter()
@@ -712,6 +898,8 @@ def kernel_fn(data: Inputs, state: dict) -> torch.Tensor:
         if x.shape[0] <= POOLER_TRITON_MAX_M:
             return _pooler_triton(x, state["pooler"])
         return x @ state["pooler_kn"]
+    if layer == "qkv_gate" and x.shape[0] <= QKV_SKINNY_MAX_M:
+        return _qkv_skinny(x, state)
     if layer == "o" and x.shape[0] <= O_TRITON_MAX_M:
         return _pooler_triton(x, state["o"], configs=O_CONFIGS)
     if layer == "unpooler" and UNPOOL_SKINNY_ROUTE and x.shape[0] <= SKINNY_CONFIGS["unpool_slice"]["max_m"] \
