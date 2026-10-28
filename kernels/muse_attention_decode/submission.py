@@ -155,12 +155,16 @@ struct AttnParams {
   const float* inv_freq;
   __nv_bfloat16* out;
   int hq, hkv, window, rope;
+  int fl, pf;  // fl: 8 lanes per 128 B key row (one full line per request); pf: L2::128B prefetch hint
   float sc;   // qk_scale_factor * sm_scale * log2(e) * kv_scale
 };
 
 DEVI uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 DEVI void cp_async16(uint32_t dst, const void* src, int n) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(n));
+}
+DEVI void cp_async16pf(uint32_t dst, const void* src, int n) {
+  asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(n));
 }
 DEVI void cp_async4(uint32_t dst, const void* src, int n) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(dst), "l"(src), "r"(n));
@@ -348,6 +352,28 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
   };
   auto issue = [&](int t) {
     if (t >= ntiles) return;
+    if (p.fl) {
+      uint8_t* st = stages + (t % NST) * STAGE_BYTES;
+      const int c = tid & 7;
+#pragma unroll
+      for (int i = 0; i < 2; i++) {
+        const int key = (tid >> 3) + 32 * i;
+        const int pos = s0 + t * TK + key;
+        const bool v = pos < s1;
+        long long row = 0;
+        if (v) row = (long long)ent[(t % (2 * NST)) * TK + key] * p.page + pos % p.page;
+        const uint8_t* ks = p.kc + row * rowbytes + pair * ROWB + c * 16;
+        const uint8_t* vs = p.vc + row * rowbytes + pair * ROWB + c * 16;
+        if (p.pf) {
+          cp_async16pf(smem_u32(st + swz(key, c)), ks, v ? 16 : 0);
+          cp_async16pf(smem_u32(st + TK * ROWB + swz(key, c)), vs, v ? 16 : 0);
+        } else {
+          cp_async16(smem_u32(st + swz(key, c)), ks, v ? 16 : 0);
+          cp_async16(smem_u32(st + TK * ROWB + swz(key, c)), vs, v ? 16 : 0);
+        }
+      }
+      return;
+    }
     const int pos = s0 + t * TK + lkey;
     const bool v = pos < s1;
     long long row = 0;
@@ -358,8 +384,13 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
 #pragma unroll
     for (int i = 0; i < 2; i++) {
       const int c = lpart + 4 * i;
-      cp_async16(smem_u32(st + swz(lkey, c)), ks + c * 16, v ? 16 : 0);
-      cp_async16(smem_u32(st + TK * ROWB + swz(lkey, c)), vs + c * 16, v ? 16 : 0);
+      if (p.pf) {
+        cp_async16pf(smem_u32(st + swz(lkey, c)), ks + c * 16, v ? 16 : 0);
+        cp_async16pf(smem_u32(st + TK * ROWB + swz(lkey, c)), vs + c * 16, v ? 16 : 0);
+      } else {
+        cp_async16(smem_u32(st + swz(lkey, c)), ks + c * 16, v ? 16 : 0);
+        cp_async16(smem_u32(st + TK * ROWB + swz(lkey, c)), vs + c * 16, v ? 16 : 0);
+      }
     }
   };
 
@@ -565,6 +596,8 @@ void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache
   p.inv_freq = inv_freq.data_ptr<float>();
   p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
   p.hq = (int)hq; p.hkv = (int)hkv; p.window = (int)window; p.rope = (int)rope; p.sc = (float)sc;
+  p.fl = (int)((variant >> 3) & 1); p.pf = (int)((variant >> 4) & 1);
+  variant &= 7;
   const int B = (int)seq_lens.size(0), H = (int)hkv;
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   TORCH_CHECK(L == 1 || L == 8, "L must be 1 or 8");
@@ -672,7 +705,7 @@ def _build():
         from torch.utils.cpp_extension import load_inline
         t0 = time.perf_counter()
         _MOD = load_inline(
-            name="attn_decode_v2", cpp_sources=CPP_SRC, cuda_sources=CUDA_SRC,
+            name="attn_decode_v3", cpp_sources=CPP_SRC, cuda_sources=CUDA_SRC,
             functions=["attn_cluster", "fa3_pre", "fa3_post"],
             extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "-std=c++20",
                                "--expt-relaxed-constexpr"],
@@ -740,7 +773,8 @@ def _fa3pre(data):
     return out
 
 
-CL_VARIANTS = {"cluster": 0, "clpad": 1, "cldeep": 2, "clrg2": 3, "clrg4": 4}
+CL_VARIANTS = {"cluster": 0, "clpad": 1, "clrg2": 3, "clrg4": 4,
+               "clfl": 8, "clpf": 16, "clflpf": 24, "clrg4flpf": 28}
 ROUTES = {"base": _baseline, "fa3pre": _fa3pre}
 for _n, _v in CL_VARIANTS.items():
     ROUTES[_n] = (lambda v: (lambda data: _cluster(data, v)))(_v)
@@ -1001,7 +1035,7 @@ def _autotune():
     for B, L, layer in SCORED:
         cls = layer[0]
         cands = ["base"] + [r for r in CUSTOM if _OK[(r, cls)]
-                            and not (L == 1 and r in ("clrg2", "clrg4"))
+                            and not (L == 1 and r.startswith("clrg"))
                             and not (cls == "f" and B == 1 and r in CL_VARIANTS)]
         res = {}
         try:
