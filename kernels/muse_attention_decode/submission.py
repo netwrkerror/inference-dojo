@@ -148,7 +148,7 @@ constexpr int PSTRIDE = 68;       // floats per partial row: m, l, pad, pad, O[6
 struct AttnParams {
   const __nv_bfloat16* qkv; long long qkv_stride;
   const int* seq_lens;
-  const long long* cache_loc;
+  const int64_t* cache_loc;
   const int* page_table; int maxp; int page;
   uint8_t* kc; uint8_t* vc;
   const float* k_scale; const float* v_scale;
@@ -568,7 +568,7 @@ void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache
 
 // ---- FA3 path helpers ----
 __global__ void pre_kernel(const __nv_bfloat16* qkv, long long stride, const int* seq_lens, int L,
-                           const long long* cache_loc, uint8_t* kc, uint8_t* vc, const float* k_scale,
+                           const int64_t* cache_loc, uint8_t* kc, uint8_t* vc, const float* k_scale,
                            const float* v_scale, const float* inv_freq, uint8_t* q_out, int hq, int hkv, int rope) {
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int row = blockIdx.x * 8 + warp;
