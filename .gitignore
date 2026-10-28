@@ -17,3 +17,5 @@ __pycache__/
 
 # docs
 NOTES.md
+# autonomous-run status (local only)
+STATUS.md

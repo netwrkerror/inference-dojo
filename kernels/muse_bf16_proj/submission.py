@@ -383,7 +383,10 @@ POOLER_CONFIGS = {
     16: dict(BLOCK_M=32, BLOCK_K=256, num_stages=4, num_warps=4),
 }
 # Sweep configs in prepare(), print cuBLAS's grids and Triton's Hopper features (diagnostics only).
-POOLER_PROFILE = True
+POOLER_PROFILE = False
+# Time every scored BF16 case under several backends in prepare() (diagnostics only; nothing is kept).
+BREADTH_PROFILE = False
+PREPARE_DIAG_BUDGET_S = 240  # stop optional diagnostics past this, inside prepare()'s 300 s
 POOLER_SWEEP = [  # (BLOCK_M, BLOCK_K, num_stages, num_warps)
     (32, 256, 4, 4),
     (32, 128, 6, 4),
@@ -549,8 +552,101 @@ def _report_cublas_pooler_grids(w: torch.Tensor) -> None:
                       f"regs {a.get('registers per thread')} smem {a.get('shared memory')}", flush=True)
 
 
+BREADTH_SHAPES = {"qkv_gate": (2304, 8192), "o": (8192, 1024), "pooler": (4096, 8192), "unpooler": (8192, 4096)}
+BREADTH_M = (1, 8, 16, 32, 128, 256)
+BREADTH_SMALL_CFGS = [(16, 512, 4, 4), (32, 512, 4, 4), (64, 256, 4, 4)]  # BLOCK_M, BLOCK_K, stages, warps
+BREADTH_LARGE_CFGS = [(64, 128, 64, 4, 4), (128, 128, 64, 4, 8), (128, 64, 128, 3, 8)]  # + BLOCK_T second
+
+
+@triton.jit(do_not_specialize=["m"])
+def _gemm_probe_kernel(w_ptr, x_ptr, out_ptr, m, N: tl.constexpr, K: tl.constexpr,
+                       BLOCK_M: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_K: tl.constexpr):
+    """Profiling-only copy of _pooler_kernel with a token-tile grid axis, for any N, K and m."""
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    toks = tl.program_id(1) * BLOCK_T + tl.arange(0, BLOCK_T)
+    acc = tl.zeros((BLOCK_M, BLOCK_T), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        ks = k0 + tl.arange(0, BLOCK_K)
+        w = tl.load(w_ptr + rows[:, None] * K + ks[None, :])
+        xt = tl.load(x_ptr + toks[None, :] * K + ks[:, None], mask=toks[None, :] < m, other=0.0)
+        acc = tl.dot(w, xt, acc)
+    tl.store(out_ptr + toks[None, :] * N + rows[:, None], acc.to(tl.bfloat16), mask=toks[None, :] < m)
+
+
+def _probe_launch(x: torch.Tensor, w: torch.Tensor, bm: int, bt: int, bk: int, stages: int, warps: int):
+    m, (n, k) = x.shape[0], w.shape
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    _gemm_probe_kernel[(n // bm, triton.cdiv(m, bt))](w, x, out, m, N=n, K=k, BLOCK_M=bm, BLOCK_T=bt, BLOCK_K=bk,
+                                                      num_stages=stages, num_warps=warps)
+    return out
+
+
+def _profile_breadth(weights: Weights, t_prepare0: float) -> None:
+    """Cold-L2 (read flush) event timing of every scored BF16 case: cuBLAS, cuBLASLt, [K, N] weight layout,
+    the Triton streaming kernel's configs, and SGLang's Hopper GEMV at m=1. Prints; nothing is kept."""
+    flush = torch.zeros(32 * 2**20, dtype=torch.float32, device="cuda")
+    gen = torch.Generator(device="cuda").manual_seed(99)
+    try:
+        from sglang.kernels.ops.gemm.hopper_bf16_gemv import hopper_bf16_gemv, use_hopper_bf16_gemv
+    except Exception as e:
+        hopper_bf16_gemv = use_hopper_bf16_gemv = None
+        print(f"[breadth] hopper_bf16_gemv unavailable: {type(e).__name__}: {e}", flush=True)
+    default_blas = torch.backends.cuda.preferred_blas_library()
+    print("[breadth] cold-L2 (read flush) event-timed GPU us; cfg = BLOCK_M,BLOCK_T,BLOCK_K,stages,warps", flush=True)
+    for layer, (n_full, k) in BREADTH_SHAPES.items():
+        w_full = weights[layer]
+        wt_full = w_full.t().contiguous()
+        for m in BREADTH_M:
+            if time.perf_counter() - t_prepare0 > PREPARE_DIAG_BUDGET_S:
+                print(f"[breadth] budget reached; skipped {layer} m>={m} and later layers", flush=True)
+                del flush
+                return
+            n = 1024 if layer == "unpooler" and m <= 8 else n_full
+            w, wt = w_full[:n], wt_full[:, :n]
+            x = torch.randn(m, k, generator=gen, device="cuda").to(torch.bfloat16)
+            ref = x.double() @ w.double().T
+            cells = {}
+            cells["cublas"] = _time_cold_us(lambda: x @ w.T, flush)
+            try:
+                torch.backends.cuda.preferred_blas_library("cublaslt")
+                cells["cublaslt"] = _time_cold_us(lambda: x @ w.T, flush)
+            finally:
+                torch.backends.cuda.preferred_blas_library(default_blas)
+            cells["w[K,N]"] = _time_cold_us(lambda: x @ wt, flush)
+            cfgs = ([(bm, 16 if m <= 16 else 32, bk, s, nw) for bm, bk, s, nw in BREADTH_SMALL_CFGS] if m <= 32
+                    else list(BREADTH_LARGE_CFGS))
+            best = None
+            for bm, bt, bk, s, nw in cfgs:
+                if n % bm or k % bk:
+                    continue
+                try:
+                    out = _probe_launch(x, w, bm, bt, bk, s, nw)
+                    err = float((out.double() - ref).norm() / ref.norm())
+                    if not err < 5e-3:
+                        cells[f"triton {bm},{bt},{bk},{s},{nw}"] = f"err {err:.1e}"
+                        continue
+                    t = _time_cold_us(lambda: _probe_launch(x, w, bm, bt, bk, s, nw), flush)
+                    cells[f"triton {bm},{bt},{bk},{s},{nw}"] = t
+                    best = t if best is None or t < best else best
+                except Exception as e:
+                    cells[f"triton {bm},{bt},{bk},{s},{nw}"] = type(e).__name__
+            if hopper_bf16_gemv is not None and use_hopper_bf16_gemv(m, n, k):
+                try:
+                    out = hopper_bf16_gemv(x, w)
+                    err = float((out.double() - ref).norm() / ref.norm())
+                    cells["sglang_gemv"] = _time_cold_us(lambda: hopper_bf16_gemv(x, w), flush) if err < 5e-3 \
+                        else f"err {err:.1e}"
+                except Exception as e:
+                    cells["sglang_gemv"] = f"{type(e).__name__}: {str(e)[:80]}"
+            text = "  ".join(f"{name}={v:.2f}" if isinstance(v, float) else f"{name}={v}" for name, v in cells.items())
+            print(f"[breadth] {layer} m={m} n={n}: {text}", flush=True)
+        del wt_full
+    del flush
+
+
 def prepare(weights: Weights) -> dict:
     """Called once, untimed, before any case. Repack the weights as you like."""
+    t_prepare0 = time.perf_counter()
     state = dict(weights)
     router = weights["router"]
     hi = router.to(torch.bfloat16)
@@ -574,6 +670,9 @@ def prepare(weights: Weights) -> dict:
             print(f"[cublas pooler] profiler failed: {type(e).__name__}: {e}", flush=True)
         _report_triton_hopper_features()
         _sweep_pooler(weights["pooler"])
+    if BREADTH_PROFILE:
+        _profile_breadth(weights, t_prepare0)
+        print(f"[breadth] prepare() total {time.perf_counter() - t_prepare0:.1f} s", flush=True)
     return state
 
 
