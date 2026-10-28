@@ -305,13 +305,16 @@ DEVI void tile_compute(WarpState& st, uint32_t kbase, uint32_t vbase, int nsub, 
   }
 }
 
-template <int L>
-__global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, 2) attn_cluster_kernel(AttnParams p) {
-  constexpr int MTH = (8 * L + 15) / 16;  // m-tiles per kv head
+// L: query tokens per request; RG: row groups (CTAs splitting the L tokens); NS: pipeline stages.
+template <int L, int RG, int NS, int MINB>
+__global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_cluster_kernel(AttnParams p) {
+  constexpr int LT = L / RG;              // tokens handled by this CTA
+  constexpr int NST = NS;
+  constexpr int MTH = (8 * LT + 15) / 16;  // m-tiles per kv head
   constexpr int NMT = 2 * MTH;
   constexpr int KG = 8 / NMT;             // key groups (warps sharing an m-tile)
   constexpr int NSB = 4 / KG;             // 16-key sub-blocks per warp per tile
-  constexpr int R = 16 * L;               // real rows (token j, local q head) per CTA
+  constexpr int R = 16 * LT;              // real rows (token j, local q head) per CTA
   constexpr int QROWS = MTH * 16;
   extern __shared__ __align__(128) uint8_t smem[];
   uint8_t* stages = smem;
@@ -323,7 +326,7 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, 2) attn_cluste
 
   cg::cluster_group cluster = cg::this_cluster();
   const int rank = (int)cluster.block_rank();
-  const int pair = blockIdx.y, b = blockIdx.z;
+  const int pair = blockIdx.y / RG, rg = blockIdx.y % RG, jbase = rg * LT, b = blockIdx.z;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int seq = p.seq_lens[b];
   const int lo = p.window ? max(0, seq - (p.window - 1)) : 0;
@@ -375,7 +378,7 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, 2) attn_cluste
     const int nrows = R + (do_new ? 4 * L : 0);
     for (int r = warp; r < nrows; r += NTH / 32) {
       int j, kind, hl;
-      if (r < R) { j = r / 16; hl = r % 16; kind = 0; }
+      if (r < R) { j = jbase + r / 16; hl = r % 16; kind = 0; }
       else { const int rr = r - R; j = rr / 4; hl = (rr % 4) & 1; kind = 1 + ((rr % 4) >> 1); }
       const long long t = (long long)b * L + j;
       const __nv_bfloat16* src = p.qkv + t * p.qkv_stride;
@@ -387,7 +390,7 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, 2) attn_cluste
       float x0 = __bfloat162float(xv.x), x1 = __bfloat162float(xv.y);
       if (kind < 2) norm_rope(x0, x1, lane, p.rope != 0, (float)(seq + j), p.inv_freq);
       if (kind == 0) {
-        const int kvh = hl >> 3, idx = j * 8 + (hl & 7);
+        const int kvh = hl >> 3, idx = (j - jbase) * 8 + (hl & 7);
         uint8_t* d = q_s + (kvh * QROWS + idx) * HD + 2 * lane;
         d[0] = to_fp8(x0); d[1] = to_fp8(x1);
       } else {
@@ -396,8 +399,10 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, 2) attn_cluste
         const int byte = hl * HD + 2 * lane;
         uint8_t* d = (kind == 1 ? newk : newv) + swz(j, byte >> 4) + (byte & 15);
         d[0] = e0; d[1] = e1;
-        uint8_t* cache = (kind == 1 ? p.kc : p.vc) + p.cache_loc[t] * rowbytes + (pair * 2 + hl) * HD + 2 * lane;
-        *reinterpret_cast<uint16_t*>(cache) = (uint16_t)e0 | ((uint16_t)e1 << 8);
+        if (rg == 0) {
+          uint8_t* cache = (kind == 1 ? p.kc : p.vc) + p.cache_loc[t] * rowbytes + (pair * 2 + hl) * HD + 2 * lane;
+          *reinterpret_cast<uint16_t*>(cache) = (uint16_t)e0 | ((uint16_t)e1 << 8);
+        }
       }
     }
   }
@@ -426,7 +431,7 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, 2) attn_cluste
 #pragma unroll
   for (int rr = 0; rr < 2; rr++) {
     const int idx = mi * 16 + g + rr * 8;
-    jr[rr] = (idx < 8 * L) ? (idx >> 3) : 0;
+    jr[rr] = jbase + ((idx < 8 * LT) ? (idx >> 3) : 0);
   }
   const int big = 0x7fffffff;
   const int lo0 = p.window ? seq + jr[0] - (p.window - 1) : -big;
@@ -466,7 +471,7 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, 2) attn_cluste
 #pragma unroll
     for (int rr = 0; rr < 2; rr++) {
       const int idx = mi * 16 + g + rr * 8;
-      if (idx < 8 * L) {
+      if (idx < 8 * LT) {
         const int r = (idx >> 3) * 16 + h * 8 + (idx & 7);
         float* pr = part + (kg * R + r) * PSTRIDE;
         if (tq == 0) { pr[0] = st.m[rr]; pr[1] = rr ? l1 : l0; }
@@ -505,7 +510,7 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, 2) attn_cluste
 #pragma unroll
       for (int off = 8; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
       const float inv = rsqrtf(ss * (1.f / 64.f) + 1e-5f);
-      const int j = r / 16, qhl = r % 16;
+      const int j = jbase + r / 16, qhl = r % 16;
       const long long t = (long long)b * L + j;
       const int head = pair * 16 + qhl;
       const __nv_bfloat16* gp = p.qkv + t * p.qkv_stride + (long long)(p.hq + 2 * p.hkv) * HD + head * HD + dl * 4;
@@ -525,16 +530,26 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, 2) attn_cluste
   cluster.sync();
 }
 
-template <int L>
-static int smem_bytes() {
-  constexpr int MTH = (8 * L + 15) / 16;
-  return NST * STAGE_BYTES + 2 * MTH * 16 * HD + 2 * 16 * ROWB + 2 * NST * TK * 4;
+template <int L, int RG, int NS, int MINB>
+static void launch_v(const AttnParams& p, int B, int hkv, int pad, cudaStream_t stream) {
+  constexpr int LT = L / RG;
+  constexpr int MTH = (8 * LT + 15) / 16;
+  int smem = NS * STAGE_BYTES + 2 * MTH * 16 * HD + 2 * 16 * ROWB + 2 * NS * TK * 4;
+  if (pad && smem < 120 * 1024) smem = 120 * 1024;   // force one CTA per SM
+  static int set = 0;
+  if (smem > set) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(attn_cluster_kernel<L, RG, NS, MINB>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    set = smem;
+  }
+  dim3 grid(CL, (unsigned)(hkv / 2 * RG), (unsigned)B);
+  attn_cluster_kernel<L, RG, NS, MINB><<<grid, NTH, smem, stream>>>(p);
 }
 
+// variant: 0 = NS6/2 per SM, 1 = NS6 padded to 1 per SM, 2 = NS12 1 per SM, 3 = rows split in 2, 4 = rows split in 4
 void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table,
                   torch::Tensor kc, torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale,
                   torch::Tensor inv_freq, torch::Tensor out, int64_t L, int64_t hq, int64_t hkv, int64_t page,
-                  int64_t window, int64_t rope, double sc) {
+                  int64_t window, int64_t rope, double sc, int64_t variant) {
   AttnParams p;
   p.qkv = reinterpret_cast<const __nv_bfloat16*>(qkv.data_ptr());
   p.qkv_stride = qkv.size(-1);
@@ -550,18 +565,19 @@ void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache
   p.inv_freq = inv_freq.data_ptr<float>();
   p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
   p.hq = (int)hq; p.hkv = (int)hkv; p.window = (int)window; p.rope = (int)rope; p.sc = (float)sc;
-  const int B = (int)seq_lens.size(0);
-  dim3 grid(CL, (unsigned)(hkv / 2), (unsigned)B);
-  auto stream = at::cuda::getCurrentCUDAStream();
+  const int B = (int)seq_lens.size(0), H = (int)hkv;
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  TORCH_CHECK(L == 1 || L == 8, "L must be 1 or 8");
   if (L == 1) {
-    static bool init1 = false;
-    if (!init1) { cudaFuncSetAttribute(attn_cluster_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<1>()); init1 = true; }
-    attn_cluster_kernel<1><<<grid, NTH, smem_bytes<1>(), stream>>>(p);
+    if (variant == 1) launch_v<1, 1, 6, 1>(p, B, H, 1, stream);
+    else if (variant == 2) launch_v<1, 1, 12, 1>(p, B, H, 0, stream);
+    else launch_v<1, 1, 6, 2>(p, B, H, 0, stream);
   } else {
-    TORCH_CHECK(L == 8, "L must be 1 or 8");
-    static bool init8 = false;
-    if (!init8) { cudaFuncSetAttribute(attn_cluster_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<8>()); init8 = true; }
-    attn_cluster_kernel<8><<<grid, NTH, smem_bytes<8>(), stream>>>(p);
+    if (variant == 1) launch_v<8, 1, 6, 1>(p, B, H, 1, stream);
+    else if (variant == 2) launch_v<8, 1, 12, 1>(p, B, H, 0, stream);
+    else if (variant == 3) launch_v<8, 2, 6, 2>(p, B, H, 0, stream);
+    else if (variant == 4) launch_v<8, 4, 6, 2>(p, B, H, 0, stream);
+    else launch_v<8, 1, 6, 2>(p, B, H, 0, stream);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -639,7 +655,7 @@ CPP_SRC = r"""
 void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table,
                   torch::Tensor kc, torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale,
                   torch::Tensor inv_freq, torch::Tensor out, int64_t L, int64_t hq, int64_t hkv, int64_t page,
-                  int64_t window, int64_t rope, double sc);
+                  int64_t window, int64_t rope, double sc, int64_t variant);
 void fa3_pre(torch::Tensor qkv, torch::Tensor seq_lens, int64_t L, torch::Tensor cache_loc, torch::Tensor kc,
              torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale, torch::Tensor inv_freq,
              torch::Tensor q_out, int64_t hq, int64_t hkv, int64_t rope);
@@ -656,7 +672,7 @@ def _build():
         from torch.utils.cpp_extension import load_inline
         t0 = time.perf_counter()
         _MOD = load_inline(
-            name="attn_decode_v1", cpp_sources=CPP_SRC, cuda_sources=CUDA_SRC,
+            name="attn_decode_v2", cpp_sources=CPP_SRC, cuda_sources=CUDA_SRC,
             functions=["attn_cluster", "fa3_pre", "fa3_post"],
             extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "-std=c++20",
                                "--expt-relaxed-constexpr"],
@@ -682,7 +698,7 @@ def _inv_freq(theta, device):
     return t
 
 
-def _cluster(data):
+def _cluster(data, variant=0):
     cfg = data["config"]
     B, L, hq, hkv = cfg["batch"], cfg["q_len"], cfg["num_q_heads"], cfg["num_kv_heads"]
     qkv = data["qkv"]
@@ -690,7 +706,8 @@ def _cluster(data):
     sc = cfg["qk_scale_factor"] * cfg["sm_scale"] * LOG2E * cfg["kv_scale"]
     _MOD.attn_cluster(qkv, data["seq_lens"], data["cache_loc"], data["page_table"], data["k_cache"],
                       data["v_cache"], data["k_scale"], data["v_scale"], _inv_freq(cfg["rope_theta"], qkv.device),
-                      out, L, hq, hkv, cfg["page_size"], cfg["window"], 1 if cfg["rope_theta"] else 0, sc)
+                      out, L, hq, hkv, cfg["page_size"], cfg["window"], 1 if cfg["rope_theta"] else 0, sc,
+                      variant)
     return out
 
 
@@ -723,9 +740,15 @@ def _fa3pre(data):
     return out
 
 
-ROUTES = {"base": _baseline, "cluster": _cluster, "fa3pre": _fa3pre}
+CL_VARIANTS = {"cluster": 0, "clpad": 1, "cldeep": 2, "clrg2": 3, "clrg4": 4}
+ROUTES = {"base": _baseline, "fa3pre": _fa3pre}
+for _n, _v in CL_VARIANTS.items():
+    ROUTES[_n] = (lambda v: (lambda data: _cluster(data, v)))(_v)
+CUSTOM = [r for r in ROUTES if r != "base"]
 # (route, layer class) -> validated by the import-time self-test on synthetic inputs
-_OK = {("cluster", "s"): False, ("cluster", "f"): False, ("fa3pre", "s"): False, ("fa3pre", "f"): False}
+_OK = {(r, c): False for r in CUSTOM for c in ("s", "f")}
+# (layer class, q_len, batch) -> fastest validated route, timed at import on the scored shapes
+_BEST = {}
 
 
 def _route(cfg):
@@ -733,12 +756,18 @@ def _route(cfg):
     hq, hkv = cfg["num_q_heads"], cfg["num_kv_heads"]
     if cfg["head_dim"] != 64 or hq != 8 * hkv or hkv % 2 or cfg["q_len"] not in (1, 8):
         return "base"
-    if cfg["window"]:
+    cls = "s" if cfg["window"] else "f"
+    B = cfg["batch"]
+    nb = 1 if B < 8 else (16 if B < 24 else 32)
+    r = _BEST.get((cls, cfg["q_len"], nb))
+    if r is not None and (r == "base" or _OK[(r, cls)]):
+        return r
+    if cls == "s":
         if _OK[("cluster", "s")]:
             return "cluster"
         return "fa3pre" if _OK[("fa3pre", "s")] else "base"
-    if cfg["batch"] * hkv // 2 >= 16 and _OK[("cluster", "f")]:
-        return "cluster"   # >= 128 CTAs: one 8-CTA cluster per (request, kv pair) fills the GPU
+    if B * hkv // 2 >= 16 and _OK[("cluster", "f")]:
+        return "cluster"
     return "fa3pre" if _OK[("fa3pre", "f")] else "base"
 
 
@@ -945,7 +974,7 @@ SCORED = [(B, L, layer) for L in (1, 8) for B in (1, 16, 32) for layer in ("slid
 
 
 def _selftest():
-    for route in ("cluster", "fa3pre"):
+    for route in CUSTOM:
         ok_cls = {"s": True, "f": True}
         cases = [(name, kw, False) for name, kw in TEST_CASES]
         cases += [(f"scored {layer[0]} B{B} L{L} graph", dict(batch=B, ctx=80000, layer=layer, L=L), True)
@@ -964,6 +993,36 @@ def _selftest():
             _OK[(route, cls)] = ok
         torch.cuda.empty_cache()
     print("[selftest] summary", _OK, f"t={time.perf_counter() - _T0:.0f}s", flush=True)
+
+
+def _autotune():
+    """Time every validated route on each scored shape (CUDA-graph replay, cold L2); keep the fastest."""
+    t0 = time.perf_counter()
+    for B, L, layer in SCORED:
+        cls = layer[0]
+        cands = ["base"] + [r for r in CUSTOM if _OK[(r, cls)]
+                            and not (L == 1 and r in ("clrg2", "clrg4"))
+                            and not (cls == "f" and B == 1 and r in CL_VARIANTS)]
+        res = {}
+        try:
+            d = _make(seed=7, batch=B, ctx=80000, layer=layer, L=L)
+            for r in cands:
+                try:
+                    res[r] = _time_graph(lambda: ROUTES[r](d))
+                except Exception as e:  # noqa: BLE001
+                    print("[tune] EXC", r, repr(e)[:200], flush=True)
+        except Exception as e:  # noqa: BLE001
+            print("[tune] EXC make", repr(e)[:200], flush=True)
+        d = None
+        torch.cuda.empty_cache()
+        if res:
+            best = min(res, key=res.get)
+            if best != "base" and res[best] > res.get("base", 1e9) - 0.3:
+                best = "base"   # within noise of SGLang: keep the reference path
+            _BEST[(cls, L, B)] = best
+        print(f"[tune] {cls} B{B} L{L} -> {_BEST.get((cls, L, B))} " +
+              " ".join(f"{k}={v:.2f}" for k, v in res.items()), flush=True)
+    print(f"[tune] done in {time.perf_counter() - t0:.1f}s", flush=True)
 
 
 _FLUSH = None
@@ -1095,8 +1154,8 @@ def _sweep():
         except Exception as e:  # noqa: BLE001
             print("[sweep] base/fa3 EXC", tag, repr(e)[:300], flush=True)
         if _MOD is not None:
-            for route in ("fa3pre", "cluster"):
-                if route == "cluster" and layer == "full" and B == 1:
+            for route in CUSTOM:
+                if route in CL_VARIANTS and layer == "full" and B == 1:
                     continue
                 try:
                     res[route] = _time_graph(lambda: ROUTES[route](d))
@@ -1119,6 +1178,7 @@ if torch.cuda.is_available():
         _build()
         if _MOD is not None and SELFTEST:
             _selftest()
+            _autotune()
         if PROFILE:
             _sweep()
     except Exception as _e:  # noqa: BLE001
