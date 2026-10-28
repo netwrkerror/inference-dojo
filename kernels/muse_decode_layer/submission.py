@@ -1335,6 +1335,611 @@ def _custom_prepare(weights, start, count):
 
 
 
+# ========================================================================================
+# attention_decode v1 kernels (copied from dojo-attn submission_v1.py, scored 1.150x)
+# ========================================================================================
+LOG2E = 1.4426950408889634
+ATTN_CUDA_SRC = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cooperative_groups.h>
+#include <stdint.h>
+namespace cg = cooperative_groups;
+
+#define DEVI __device__ __forceinline__
+
+constexpr int HD = 64;
+constexpr int TK = 64;            // keys per pipeline stage
+constexpr int NST = 6;            // pipeline stages
+constexpr int NTH = 256;          // threads per CTA
+constexpr int CL = 8;             // CTAs per cluster (key splits)
+constexpr int ROWB = 128;         // bytes per key for one kv-head pair (2 x 64 fp8)
+constexpr int STAGE_BYTES = 2 * TK * ROWB;
+constexpr int PSTRIDE = 68;       // floats per partial row: m, l, pad, pad, O[64]
+
+struct AttnParams {
+  const __nv_bfloat16* qkv; long long qkv_stride;
+  const int* seq_lens;
+  const int64_t* cache_loc;
+  const int* page_table; int maxp; int page;
+  uint8_t* kc; uint8_t* vc;
+  const float* k_scale; const float* v_scale;
+  const float* inv_freq;
+  __nv_bfloat16* out;
+  int hq, hkv, window, rope;
+  float sc;   // qk_scale_factor * sm_scale * log2(e) * kv_scale
+};
+
+DEVI uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+DEVI void cp_async16(uint32_t dst, const void* src, int n) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(n));
+}
+DEVI void cp_async4(uint32_t dst, const void* src, int n) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(dst), "l"(src), "r"(n));
+}
+DEVI void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N> DEVI void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+
+DEVI void ldsm4(uint32_t a, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+DEVI void ldsm4t(uint32_t a, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+DEVI void mma_fp8(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+DEVI void mma_f16(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+DEVI uint32_t fp8x2_h2(uint32_t x) {
+  __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(x & 0xFFFF), __NV_E4M3);
+  return (uint32_t)h.x | ((uint32_t)h.y << 16);
+}
+DEVI uint32_t pack_h2(float a, float b) {
+  __half2 h = __floats2half2_rn(a, b);
+  return *reinterpret_cast<uint32_t*>(&h);
+}
+DEVI uint8_t to_fp8(float x) { return (uint8_t)__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3); }
+DEVI int swz(int key, int chunk) { return key * ROWB + ((chunk ^ (key & 7)) << 4); }
+
+// rmsnorm (+ interleaved RoPE) of one 64-wide head held as 2 values per lane (pair index = lane).
+DEVI void norm_rope(float& x0, float& x1, int lane, bool rope, float pos, const float* inv_freq) {
+  float ss = x0 * x0 + x1 * x1;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+  const float inv = rsqrtf(ss * (1.f / 64.f) + 1e-5f);
+  x0 *= inv; x1 *= inv;
+  if (rope) {
+    const float ang = pos * inv_freq[lane];
+    float s, c;
+    sincosf(ang, &s, &c);
+    const float y0 = x0 * c - x1 * s, y1 = x0 * s + x1 * c;
+    x0 = y0; x1 = y1;
+  }
+}
+
+struct WarpState {
+  float m[2], l[2];
+  float o[4][2][4];
+};
+
+// One warp: its m-tile (16 rows of one kv head) against its 16-key sub-blocks of a key tile.
+template <int NSB, int KG>
+DEVI void tile_compute(WarpState& st, uint32_t kbase, uint32_t vbase, int nsub, int nvalid, int pos0,
+                       uint32_t (*qa)[4], int h, int kg, int lane,
+                       int lo0, int hi0, int lo1, int hi1, float sc) {
+  const int tq = lane & 3;
+  float S[NSB][2][4];
+  bool act[NSB];
+  float mx0 = -INFINITY, mx1 = -INFINITY;
+#pragma unroll
+  for (int s = 0; s < NSB; s++) {
+    const int sb = kg + KG * s;
+    act[s] = (sb < nsub) && (sb * 16 < nvalid);
+    if (act[s]) {
+#pragma unroll
+      for (int nt = 0; nt < 2; nt++) {
+        const int key0 = sb * 16 + nt * 8;
+        const int key = key0 + (lane & 7);
+        uint32_t b0, b1, b2, b3;
+        ldsm4(kbase + swz(key, h * 4 + (lane >> 3)), b0, b1, b2, b3);
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        mma_fp8(acc, qa[0], b0, b1);
+        mma_fp8(acc, qa[1], b2, b3);
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+          const int col = key0 + 2 * tq + (e & 1);
+          const int pos = pos0 + col;
+          const bool r1 = (e >> 1) != 0;
+          const int lo = r1 ? lo1 : lo0, hi = r1 ? hi1 : hi0;
+          const bool ok = (col < nvalid) && (pos >= lo) && (pos <= hi);
+          const float v = ok ? acc[e] * sc : -INFINITY;
+          S[s][nt][e] = v;
+          if (r1) mx1 = fmaxf(mx1, v); else mx0 = fmaxf(mx0, v);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) S[s][nt][e] = -INFINITY;
+    }
+  }
+  mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+  mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+  mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+  mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+  const float mn0 = fmaxf(st.m[0], mx0), mn1 = fmaxf(st.m[1], mx1);
+  const float mu0 = (mn0 == -INFINITY) ? 0.f : mn0, mu1 = (mn1 == -INFINITY) ? 0.f : mn1;
+  const float al0 = exp2f(st.m[0] - mu0), al1 = exp2f(st.m[1] - mu1);
+  st.m[0] = mn0; st.m[1] = mn1;
+  st.l[0] *= al0; st.l[1] *= al1;
+#pragma unroll
+  for (int c = 0; c < 4; c++)
+#pragma unroll
+    for (int e = 0; e < 2; e++) {
+      st.o[c][e][0] *= al0; st.o[c][e][1] *= al0;
+      st.o[c][e][2] *= al1; st.o[c][e][3] *= al1;
+    }
+#pragma unroll
+  for (int s = 0; s < NSB; s++) {
+    if (!act[s]) continue;
+    const int sb = kg + KG * s;
+    float P[2][4];
+#pragma unroll
+    for (int nt = 0; nt < 2; nt++) {
+      P[nt][0] = exp2f(S[s][nt][0] - mu0); P[nt][1] = exp2f(S[s][nt][1] - mu0);
+      P[nt][2] = exp2f(S[s][nt][2] - mu1); P[nt][3] = exp2f(S[s][nt][3] - mu1);
+      st.l[0] += P[nt][0] + P[nt][1];
+      st.l[1] += P[nt][2] + P[nt][3];
+    }
+    const uint32_t a0 = pack_h2(P[0][0], P[0][1]), a1 = pack_h2(P[0][2], P[0][3]);
+    const uint32_t a2 = pack_h2(P[1][0], P[1][1]), a3 = pack_h2(P[1][2], P[1][3]);
+    const int mi = lane >> 3;
+    const int key = sb * 16 + (mi & 1) * 8 + (lane & 7);
+#pragma unroll
+    for (int cp = 0; cp < 4; cp += 2) {
+      uint32_t r0, r1, r2, r3;
+      ldsm4t(vbase + swz(key, h * 4 + cp + (mi >> 1)), r0, r1, r2, r3);
+      // chunk cp: r0 (keys 0-7), r1 (keys 8-15); chunk cp+1: r2, r3. Even/odd dims via byte permutes.
+      mma_f16(st.o[cp][0], a0, a1, a2, a3, fp8x2_h2(__byte_perm(r0, 0, 0x0020)), fp8x2_h2(__byte_perm(r1, 0, 0x0020)));
+      mma_f16(st.o[cp][1], a0, a1, a2, a3, fp8x2_h2(__byte_perm(r0, 0, 0x0031)), fp8x2_h2(__byte_perm(r1, 0, 0x0031)));
+      mma_f16(st.o[cp + 1][0], a0, a1, a2, a3, fp8x2_h2(__byte_perm(r2, 0, 0x0020)), fp8x2_h2(__byte_perm(r3, 0, 0x0020)));
+      mma_f16(st.o[cp + 1][1], a0, a1, a2, a3, fp8x2_h2(__byte_perm(r2, 0, 0x0031)), fp8x2_h2(__byte_perm(r3, 0, 0x0031)));
+    }
+  }
+}
+
+// L: query tokens per request; RG: row groups (CTAs splitting the L tokens); NS: pipeline stages.
+template <int L, int RG, int NS, int MINB>
+__global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_cluster_kernel(AttnParams p) {
+  constexpr int LT = L / RG;              // tokens handled by this CTA
+  constexpr int NST = NS;
+  constexpr int MTH = (8 * LT + 15) / 16;  // m-tiles per kv head
+  constexpr int NMT = 2 * MTH;
+  constexpr int KG = 8 / NMT;             // key groups (warps sharing an m-tile)
+  constexpr int NSB = 4 / KG;             // 16-key sub-blocks per warp per tile
+  constexpr int R = 16 * LT;              // real rows (token j, local q head) per CTA
+  constexpr int QROWS = MTH * 16;
+  extern __shared__ __align__(128) uint8_t smem[];
+  uint8_t* stages = smem;
+  uint8_t* q_s = smem + NST * STAGE_BYTES;          // [2][QROWS][64]
+  uint8_t* newk = q_s + 2 * QROWS * HD;             // [16 keys][128] swizzled
+  uint8_t* newv = newk + 16 * ROWB;
+  int* ent = reinterpret_cast<int*>(newv + 16 * ROWB);  // [2*NST][64] page entries
+  float* part = reinterpret_cast<float*>(smem);    // aliases the stages after the key loop
+
+  cg::cluster_group cluster = cg::this_cluster();
+  const int rank = (int)cluster.block_rank();
+  const int pair = blockIdx.y / RG, rg = blockIdx.y % RG, jbase = rg * LT, b = blockIdx.z;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int seq = p.seq_lens[b];
+  const int lo = p.window ? max(0, seq - (p.window - 1)) : 0;
+  const int nold = seq - lo;
+  const int chunk = ((nold + CL * 16 - 1) / (CL * 16)) * 16;
+  const int s0 = min(seq, lo + rank * chunk);
+  const int s1 = min(seq, s0 + chunk);
+  const int ntiles = (s1 - s0 + TK - 1) / TK;
+  const long long rowbytes = (long long)p.hkv * HD;
+  const int* pt = p.page_table + (long long)b * p.maxp;
+  const int lkey = tid >> 2, lpart = tid & 3;
+
+  auto load_ent = [&](int t) {
+    if (t < ntiles && tid < TK) {
+      const int pos = s0 + t * TK + tid;
+      const bool v = pos < s1;
+      cp_async4(smem_u32(ent + (t % (2 * NST)) * TK + tid), pt + (v ? pos / p.page : 0), v ? 4 : 0);
+    }
+  };
+  auto issue = [&](int t) {
+    if (t >= ntiles) return;
+    const int pos = s0 + t * TK + lkey;
+    const bool v = pos < s1;
+    long long row = 0;
+    if (v) row = (long long)ent[(t % (2 * NST)) * TK + lkey] * p.page + pos % p.page;
+    const uint8_t* ks = p.kc + row * rowbytes + pair * ROWB;
+    const uint8_t* vs = p.vc + row * rowbytes + pair * ROWB;
+    uint8_t* st = stages + (t % NST) * STAGE_BYTES;
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      const int c = lpart + 4 * i;
+      cp_async16(smem_u32(st + swz(lkey, c)), ks + c * 16, v ? 16 : 0);
+      cp_async16(smem_u32(st + TK * ROWB + swz(lkey, c)), vs + c * 16, v ? 16 : 0);
+    }
+  };
+
+  // page entries for the first NST-1 tiles
+  for (int t = 0; t < NST - 1; t++) load_ent(t);
+  cp_commit();
+
+  // ---- queries (and, on the last rank, the new keys/values): rmsnorm (+RoPE), FP8 ----
+  const bool do_new = (rank == CL - 1);
+  for (int i = tid; i < 2 * QROWS * HD / 16; i += NTH) reinterpret_cast<uint4*>(q_s)[i] = make_uint4(0, 0, 0, 0);
+  if (do_new)
+    for (int i = tid; i < 2 * 16 * ROWB / 16; i += NTH) reinterpret_cast<uint4*>(newk)[i] = make_uint4(0, 0, 0, 0);
+  __syncthreads();
+  {
+    const float kinv = 1.f / p.k_scale[0], vinv = 1.f / p.v_scale[0];
+    const int nrows = R + (do_new ? 4 * L : 0);
+    for (int r = warp; r < nrows; r += NTH / 32) {
+      int j, kind, hl;
+      if (r < R) { j = jbase + r / 16; hl = r % 16; kind = 0; }
+      else { const int rr = r - R; j = rr / 4; hl = (rr % 4) & 1; kind = 1 + ((rr % 4) >> 1); }
+      const long long t = (long long)b * L + j;
+      const __nv_bfloat16* src = p.qkv + t * p.qkv_stride;
+      int col;
+      if (kind == 0) col = (pair * 16 + hl) * HD;
+      else if (kind == 1) col = (p.hq + pair * 2 + hl) * HD;
+      else col = (p.hq + p.hkv + pair * 2 + hl) * HD;
+      const __nv_bfloat162 xv = *reinterpret_cast<const __nv_bfloat162*>(src + col + 2 * lane);
+      float x0 = __bfloat162float(xv.x), x1 = __bfloat162float(xv.y);
+      if (kind < 2) norm_rope(x0, x1, lane, p.rope != 0, (float)(seq + j), p.inv_freq);
+      if (kind == 0) {
+        const int kvh = hl >> 3, idx = (j - jbase) * 8 + (hl & 7);
+        uint8_t* d = q_s + (kvh * QROWS + idx) * HD + 2 * lane;
+        d[0] = to_fp8(x0); d[1] = to_fp8(x1);
+      } else {
+        const float sinv = (kind == 1) ? kinv : vinv;
+        const uint8_t e0 = to_fp8(x0 * sinv), e1 = to_fp8(x1 * sinv);
+        const int byte = hl * HD + 2 * lane;
+        uint8_t* d = (kind == 1 ? newk : newv) + swz(j, byte >> 4) + (byte & 15);
+        d[0] = e0; d[1] = e1;
+        if (rg == 0) {
+          uint8_t* cache = (kind == 1 ? p.kc : p.vc) + p.cache_loc[t] * rowbytes + (pair * 2 + hl) * HD + 2 * lane;
+          *reinterpret_cast<uint16_t*>(cache) = (uint16_t)e0 | ((uint16_t)e1 << 8);
+        }
+      }
+    }
+  }
+
+  cp_wait<0>();
+  __syncthreads();
+  // data for tiles 0..NST-2; each group also carries page entries NST-1 tiles ahead
+  for (int t = 0; t < NST - 1; t++) { issue(t); load_ent(t + NST - 1); cp_commit(); }
+
+  // per-warp setup
+  const int mt = warp % NMT, kg = warp / NMT;
+  const int h = mt / MTH, mi = mt % MTH;
+  const int g = lane >> 2, tq = lane & 3;
+  uint32_t qa[2][4];
+  {
+    const uint8_t* qb = q_s + (h * QROWS + mi * 16) * HD;
+#pragma unroll
+    for (int ks = 0; ks < 2; ks++) {
+      qa[ks][0] = *reinterpret_cast<const uint32_t*>(qb + g * HD + ks * 32 + 4 * tq);
+      qa[ks][1] = *reinterpret_cast<const uint32_t*>(qb + (g + 8) * HD + ks * 32 + 4 * tq);
+      qa[ks][2] = *reinterpret_cast<const uint32_t*>(qb + g * HD + ks * 32 + 16 + 4 * tq);
+      qa[ks][3] = *reinterpret_cast<const uint32_t*>(qb + (g + 8) * HD + ks * 32 + 16 + 4 * tq);
+    }
+  }
+  int jr[2];
+#pragma unroll
+  for (int rr = 0; rr < 2; rr++) {
+    const int idx = mi * 16 + g + rr * 8;
+    jr[rr] = jbase + ((idx < 8 * LT) ? (idx >> 3) : 0);
+  }
+  const int big = 0x7fffffff;
+  const int lo0 = p.window ? seq + jr[0] - (p.window - 1) : -big;
+  const int lo1 = p.window ? seq + jr[1] - (p.window - 1) : -big;
+  const int hi0 = seq + jr[0], hi1 = seq + jr[1];
+
+  WarpState st;
+  st.m[0] = st.m[1] = -INFINITY; st.l[0] = st.l[1] = 0.f;
+#pragma unroll
+  for (int c = 0; c < 4; c++)
+#pragma unroll
+    for (int e = 0; e < 2; e++)
+#pragma unroll
+      for (int i = 0; i < 4; i++) st.o[c][e][i] = 0.f;
+
+  for (int t = 0; t < ntiles; t++) {
+    cp_wait<NST - 2>();
+    __syncthreads();
+    issue(t + NST - 1);
+    load_ent(t + 2 * NST - 2);
+    cp_commit();
+    const uint8_t* stg = stages + (t % NST) * STAGE_BYTES;
+    const int tp0 = s0 + t * TK;
+    tile_compute<NSB, KG>(st, smem_u32(stg), smem_u32(stg + TK * ROWB), 4, min(TK, s1 - tp0), tp0,
+                          qa, h, kg, lane, lo0, hi0, lo1, hi1, p.sc);
+  }
+  if (do_new)
+    tile_compute<NSB, KG>(st, smem_u32(newk), smem_u32(newv), 1, L, seq, qa, h, kg, lane, lo0, hi0, lo1, hi1, p.sc);
+
+  cp_wait<0>();
+  __syncthreads();
+  // ---- per-warp partials to smem ----
+  {
+    float l0 = st.l[0], l1 = st.l[1];
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+#pragma unroll
+    for (int rr = 0; rr < 2; rr++) {
+      const int idx = mi * 16 + g + rr * 8;
+      if (idx < 8 * LT) {
+        const int r = (idx >> 3) * 16 + h * 8 + (idx & 7);
+        float* pr = part + (kg * R + r) * PSTRIDE;
+        if (tq == 0) { pr[0] = st.m[rr]; pr[1] = rr ? l1 : l0; }
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+          const float4 v = make_float4(st.o[c][0][2 * rr], st.o[c][1][2 * rr], st.o[c][0][2 * rr + 1], st.o[c][1][2 * rr + 1]);
+          *reinterpret_cast<float4*>(pr + 4 + c * 16 + 4 * tq) = v;
+        }
+      }
+    }
+  }
+  cluster.sync();
+  // ---- cluster combine (DSMEM) + rmsnorm * sigmoid(gate) ----
+  {
+    constexpr int RPR = R / CL;
+    const int rl = tid >> 4, dl = tid & 15;
+    if (rl < RPR) {
+      const int r = rank * RPR + rl;
+      float M = -INFINITY;
+      for (int src = 0; src < CL * KG; src++) {
+        const float* rp = cluster.map_shared_rank(part, src / KG) + ((src % KG) * R + r) * PSTRIDE;
+        M = fmaxf(M, rp[0]);
+      }
+      float lsum = 0.f;
+      float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
+      for (int src = 0; src < CL * KG; src++) {
+        const float* rp = cluster.map_shared_rank(part, src / KG) + ((src % KG) * R + r) * PSTRIDE;
+        const float w = exp2f(rp[0] - M);
+        lsum += w * rp[1];
+        const float4 v = *reinterpret_cast<const float4*>(rp + 4 + dl * 4);
+        o.x += w * v.x; o.y += w * v.y; o.z += w * v.z; o.w += w * v.w;
+      }
+      const float il = p.v_scale[0] / lsum;
+      o.x *= il; o.y *= il; o.z *= il; o.w *= il;
+      float ss = o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+      const float inv = rsqrtf(ss * (1.f / 64.f) + 1e-5f);
+      const int j = jbase + r / 16, qhl = r % 16;
+      const long long t = (long long)b * L + j;
+      const int head = pair * 16 + qhl;
+      const __nv_bfloat16* gp = p.qkv + t * p.qkv_stride + (long long)(p.hq + 2 * p.hkv) * HD + head * HD + dl * 4;
+      const uint2 graw = *reinterpret_cast<const uint2*>(gp);
+      const __nv_bfloat162 g01 = *reinterpret_cast<const __nv_bfloat162*>(&graw.x);
+      const __nv_bfloat162 g23 = *reinterpret_cast<const __nv_bfloat162*>(&graw.y);
+      const float y0 = o.x * inv / (1.f + __expf(-__bfloat162float(g01.x)));
+      const float y1 = o.y * inv / (1.f + __expf(-__bfloat162float(g01.y)));
+      const float y2 = o.z * inv / (1.f + __expf(-__bfloat162float(g23.x)));
+      const float y3 = o.w * inv / (1.f + __expf(-__bfloat162float(g23.y)));
+      __nv_bfloat162 w01 = __floats2bfloat162_rn(y0, y1), w23 = __floats2bfloat162_rn(y2, y3);
+      uint2 wr;
+      wr.x = *reinterpret_cast<uint32_t*>(&w01); wr.y = *reinterpret_cast<uint32_t*>(&w23);
+      *reinterpret_cast<uint2*>(p.out + t * (long long)p.hq * HD + head * HD + dl * 4) = wr;
+    }
+  }
+  cluster.sync();
+}
+
+template <int L, int RG, int NS, int MINB>
+static void launch_v(const AttnParams& p, int B, int hkv, int pad, cudaStream_t stream) {
+  constexpr int LT = L / RG;
+  constexpr int MTH = (8 * LT + 15) / 16;
+  int smem = NS * STAGE_BYTES + 2 * MTH * 16 * HD + 2 * 16 * ROWB + 2 * NS * TK * 4;
+  if (pad && smem < 120 * 1024) smem = 120 * 1024;   // force one CTA per SM
+  static int set = 0;
+  if (smem > set) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(attn_cluster_kernel<L, RG, NS, MINB>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    set = smem;
+  }
+  dim3 grid(CL, (unsigned)(hkv / 2 * RG), (unsigned)B);
+  attn_cluster_kernel<L, RG, NS, MINB><<<grid, NTH, smem, stream>>>(p);
+}
+
+// variant: 0 = NS6/2 per SM, 1 = NS6 padded to 1 per SM, 2 = NS12 1 per SM, 3 = rows split in 2, 4 = rows split in 4
+void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table,
+                  torch::Tensor kc, torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale,
+                  torch::Tensor inv_freq, torch::Tensor out, int64_t L, int64_t hq, int64_t hkv, int64_t page,
+                  int64_t window, int64_t rope, double sc, int64_t variant) {
+  AttnParams p;
+  p.qkv = reinterpret_cast<const __nv_bfloat16*>(qkv.data_ptr());
+  p.qkv_stride = qkv.size(-1);
+  p.seq_lens = seq_lens.data_ptr<int>();
+  p.cache_loc = cache_loc.data_ptr<int64_t>();
+  p.page_table = page_table.data_ptr<int>();
+  p.maxp = (int)page_table.size(1);
+  p.page = (int)page;
+  p.kc = reinterpret_cast<uint8_t*>(kc.data_ptr());
+  p.vc = reinterpret_cast<uint8_t*>(vc.data_ptr());
+  p.k_scale = k_scale.data_ptr<float>();
+  p.v_scale = v_scale.data_ptr<float>();
+  p.inv_freq = inv_freq.data_ptr<float>();
+  p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  p.hq = (int)hq; p.hkv = (int)hkv; p.window = (int)window; p.rope = (int)rope; p.sc = (float)sc;
+  const int B = (int)seq_lens.size(0), H = (int)hkv;
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  TORCH_CHECK(L == 1 || L == 8, "L must be 1 or 8");
+  if (L == 1) {
+    if (variant == 1) launch_v<1, 1, 6, 1>(p, B, H, 1, stream);
+    else if (variant == 2) launch_v<1, 1, 12, 1>(p, B, H, 0, stream);
+    else launch_v<1, 1, 6, 2>(p, B, H, 0, stream);
+  } else {
+    if (variant == 1) launch_v<8, 1, 6, 1>(p, B, H, 1, stream);
+    else if (variant == 2) launch_v<8, 1, 12, 1>(p, B, H, 0, stream);
+    else if (variant == 3) launch_v<8, 2, 6, 2>(p, B, H, 0, stream);
+    else if (variant == 4) launch_v<8, 4, 6, 2>(p, B, H, 0, stream);
+    else launch_v<8, 1, 6, 2>(p, B, H, 0, stream);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// ---- FA3 path helpers ----
+__global__ void pre_kernel(const __nv_bfloat16* qkv, long long stride, const int* seq_lens, int L,
+                           const int64_t* cache_loc, uint8_t* kc, uint8_t* vc, const float* k_scale,
+                           const float* v_scale, const float* inv_freq, uint8_t* q_out, int hq, int hkv, int rope) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int row = blockIdx.x * 8 + warp;
+  if (row >= hq + 2 * hkv) return;
+  const int t = blockIdx.y, b = t / L, j = t % L;
+  const __nv_bfloat162 xv = *reinterpret_cast<const __nv_bfloat162*>(qkv + (long long)t * stride + row * HD + 2 * lane);
+  float x0 = __bfloat162float(xv.x), x1 = __bfloat162float(xv.y);
+  if (row < hq + hkv) norm_rope(x0, x1, lane, rope != 0, (float)(seq_lens[b] + j), inv_freq);
+  uint8_t e0, e1;
+  uint8_t* dst;
+  if (row < hq) {
+    e0 = to_fp8(x0); e1 = to_fp8(x1);
+    dst = q_out + ((long long)t * hq + row) * HD + 2 * lane;
+  } else if (row < hq + hkv) {
+    const float s = 1.f / k_scale[0];
+    e0 = to_fp8(x0 * s); e1 = to_fp8(x1 * s);
+    dst = kc + cache_loc[t] * (long long)hkv * HD + (row - hq) * HD + 2 * lane;
+  } else {
+    const float s = 1.f / v_scale[0];
+    e0 = to_fp8(x0 * s); e1 = to_fp8(x1 * s);
+    dst = vc + cache_loc[t] * (long long)hkv * HD + (row - hq - hkv) * HD + 2 * lane;
+  }
+  *reinterpret_cast<uint16_t*>(dst) = (uint16_t)e0 | ((uint16_t)e1 << 8);
+}
+
+__global__ void post_kernel(const __nv_bfloat16* o, const __nv_bfloat16* qkv, long long stride, int goff,
+                            __nv_bfloat16* out, int hq) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int head = blockIdx.x * 8 + warp;
+  if (head >= hq) return;
+  const long long t = blockIdx.y;
+  const __nv_bfloat162 xv = *reinterpret_cast<const __nv_bfloat162*>(o + (t * hq + head) * HD + 2 * lane);
+  const float x0 = __bfloat162float(xv.x), x1 = __bfloat162float(xv.y);
+  float ss = x0 * x0 + x1 * x1;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+  const float inv = rsqrtf(ss * (1.f / 64.f) + 1e-5f);
+  const __nv_bfloat162 gv = *reinterpret_cast<const __nv_bfloat162*>(qkv + t * stride + goff + head * HD + 2 * lane);
+  const float g0 = 1.f / (1.f + __expf(-__bfloat162float(gv.x))), g1 = 1.f / (1.f + __expf(-__bfloat162float(gv.y)));
+  *reinterpret_cast<__nv_bfloat162*>(out + (t * hq + head) * HD + 2 * lane) = __floats2bfloat162_rn(x0 * inv * g0, x1 * inv * g1);
+}
+
+void fa3_pre(torch::Tensor qkv, torch::Tensor seq_lens, int64_t L, torch::Tensor cache_loc, torch::Tensor kc,
+             torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale, torch::Tensor inv_freq,
+             torch::Tensor q_out, int64_t hq, int64_t hkv, int64_t rope) {
+  const int T = (int)q_out.size(0);
+  dim3 grid((unsigned)((hq + 2 * hkv + 7) / 8), (unsigned)T);
+  pre_kernel<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __nv_bfloat16*>(qkv.data_ptr()), qkv.size(-1), seq_lens.data_ptr<int>(), (int)L,
+      cache_loc.data_ptr<int64_t>(), reinterpret_cast<uint8_t*>(kc.data_ptr()), reinterpret_cast<uint8_t*>(vc.data_ptr()),
+      k_scale.data_ptr<float>(), v_scale.data_ptr<float>(), inv_freq.data_ptr<float>(),
+      reinterpret_cast<uint8_t*>(q_out.data_ptr()), (int)hq, (int)hkv, (int)rope);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void fa3_post(torch::Tensor o, torch::Tensor qkv, torch::Tensor out, int64_t hq, int64_t hkv) {
+  const int T = (int)(out.numel() / (hq * HD));
+  dim3 grid((unsigned)((hq + 7) / 8), (unsigned)T);
+  post_kernel<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __nv_bfloat16*>(o.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(qkv.data_ptr()),
+      qkv.size(-1), (int)((hq + 2 * hkv) * HD), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), (int)hq);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+"""
+
+ATTN_CPP_SRC = r"""
+#include <torch/extension.h>
+void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table,
+                  torch::Tensor kc, torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale,
+                  torch::Tensor inv_freq, torch::Tensor out, int64_t L, int64_t hq, int64_t hkv, int64_t page,
+                  int64_t window, int64_t rope, double sc, int64_t variant);
+void fa3_pre(torch::Tensor qkv, torch::Tensor seq_lens, int64_t L, torch::Tensor cache_loc, torch::Tensor kc,
+             torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale, torch::Tensor inv_freq,
+             torch::Tensor q_out, int64_t hq, int64_t hkv, int64_t rope);
+void fa3_post(torch::Tensor o, torch::Tensor qkv, torch::Tensor out, int64_t hq, int64_t hkv);
+"""
+
+_INV_FREQ = {}
+
+
+def _inv_freq(theta, device):
+    """RoPE inverse frequencies exactly as the reference computes them (FP32 pow), per theta."""
+    key = (float(theta), str(device))
+    t = _INV_FREQ.get(key)
+    if t is None:
+        if theta:
+            t = (1.0 / (theta ** (torch.arange(0, 64, 2, device=device).float() / 64))).contiguous()
+        else:
+            t = torch.zeros(32, dtype=torch.float32, device=device)
+        _INV_FREQ[key] = t
+    return t
+
+
+def _cluster(data, variant=0):
+    cfg = data["config"]
+    B, L, hq, hkv = cfg["batch"], cfg["q_len"], cfg["num_q_heads"], cfg["num_kv_heads"]
+    qkv = data["qkv"]
+    out = torch.empty((B, L, hq * 64), dtype=torch.bfloat16, device=qkv.device)
+    sc = cfg["qk_scale_factor"] * cfg["sm_scale"] * LOG2E * cfg["kv_scale"]
+    _MOD.attn_cluster(qkv, data["seq_lens"], data["cache_loc"], data["page_table"], data["k_cache"],
+                      data["v_cache"], data["k_scale"], data["v_scale"], _inv_freq(cfg["rope_theta"], qkv.device),
+                      out, L, hq, hkv, cfg["page_size"], cfg["window"], 1 if cfg["rope_theta"] else 0, sc,
+                      variant)
+    return out
+
+
+def _fa3pre(data):
+    cfg = data["config"]
+    B, L, hq, hkv = cfg["batch"], cfg["q_len"], cfg["num_q_heads"], cfg["num_kv_heads"]
+    T = B * L
+    qkv = data["qkv"]
+    dev = qkv.device
+    q8 = torch.empty((T, hq, 64), dtype=FP8, device=dev)
+    _MOD.fa3_pre(qkv, data["seq_lens"], L, data["cache_loc"], data["k_cache"], data["v_cache"], data["k_scale"],
+                 data["v_scale"], _inv_freq(cfg["rope_theta"], dev), q8, hq, hkv, 1 if cfg["rope_theta"] else 0)
+    window = cfg["window"]
+    descale = {}
+    if cfg["kv_scale"] != 1.0:
+        descale = dict(k_descale=data["k_scale"].reshape(1, 1).expand(B, hkv),
+                       v_descale=data["v_scale"].reshape(1, 1).expand(B, hkv))
+    o = flash_attn_with_kvcache(
+        q=q8, k_cache=data["k_cache"], v_cache=data["v_cache"], page_table=data["page_table"],
+        cache_seqlens=data["cache_seqlens"], cu_seqlens_q=data["cu_seqlens_q"], max_seqlen_q=L,
+        softmax_scale=cfg["sm_scale"] * cfg["qk_scale_factor"], causal=True,
+        window_size=(window - 1, 0) if window else (-1, -1), scheduler_metadata=data["scheduler_metadata"],
+        **descale)
+    if isinstance(o, tuple):
+        o = o[0]
+    if o.dtype != torch.bfloat16:
+        o = o.to(torch.bfloat16)
+    out = torch.empty((B, L, hq * 64), dtype=torch.bfloat16, device=dev)
+    _MOD.fa3_post(o.contiguous(), qkv, out, hq, hkv)
+    return out
+
+
+
+_MOD = None
+
 
 # ========================================================================================
 # decode layer: glue
@@ -1345,7 +1950,37 @@ import torch.nn.functional as F  # noqa: E402,F811
 
 PROFILE = False  # timing diagnostics in prepare(); must be False in anything submitted
 # Per-op swaps. Each is validated in prepare(); failures are switched off there.
-OPS = ("o", "pooler", "router", "unpool", "experts")
+OPS = ("o", "pooler", "router", "unpool", "experts", "attn", "prenorm")
+
+
+def _attn_route(cfg):
+    """attention_decode v1's per-shape picks (its import-time autotune on the scored shapes):
+    sliding decode B<24 -> cluster kernel; sliding verify B<=2 -> clrg4; everything else fa3pre."""
+    if cfg["head_dim"] != 64 or cfg["num_q_heads"] != 8 * cfg["num_kv_heads"] or cfg["num_kv_heads"] % 2 \
+            or cfg["q_len"] not in (1, 8):
+        return None
+    if cfg["window"]:
+        if cfg["q_len"] == 1 and cfg["batch"] < 24:
+            return 0
+        if cfg["q_len"] == 8 and cfg["batch"] <= 2:
+            return 4
+    return "fa3pre"
+
+
+@triton.jit
+def _rmsnorm_kernel(x_ptr, w_ptr, out_ptr, eps, N: tl.constexpr):
+    row = tl.program_id(0)
+    offs = tl.arange(0, N)
+    x = tl.load(x_ptr + row * N + offs).to(tl.float32)
+    w = tl.load(w_ptr + offs).to(tl.float32)
+    r = tl.rsqrt(tl.sum(x * x, 0) / N + eps)
+    tl.store(out_ptr + row * N + offs, (x * r * w).to(tl.bfloat16))
+
+
+def _rmsnorm(x, w):
+    out = torch.empty_like(x)
+    _rmsnorm_kernel[(x.shape[0],)](x, w, out, RMS_EPS, N=x.shape[1], num_warps=8)
+    return out
 EXPERTS_CUSTOM_MAX_T = 16
 EXPERTS_BSM16_MIN_T = 128
 CUSTOM_MOE_CFG = 10  # stage-major layout, cfg 0 (moe v2 bs 1/8/16)
@@ -1378,12 +2013,10 @@ def _experts_custom(x, topk_weights, local_ids, state):
     return out
 
 
-def _layer(data, state, opt):
+def _attn_sglang(data, qkv, state):
     cfg = data["config"]
     batch, length, tokens = cfg["batch"], cfg["q_len"], cfg["tokens"]
     hq, hkv, d = cfg["num_q_heads"], cfg["num_kv_heads"], cfg["head_dim"]
-    dense = state["dense"]
-    qkv = _gemm(data["attn_input"], dense["qkv_gate"])
     if cfg["rope_theta"]:
         q, k = state["qk_norm"](qkv, data["positions"], state["cos_sin"])
     else:
@@ -1412,6 +2045,22 @@ def _layer(data, state, opt):
     if isinstance(out, tuple):
         out = out[0]
     o = state["o_norm_gate"](out.reshape(tokens, hq * d).to(torch.bfloat16), gate)
+    return o
+
+
+def _layer(data, state, opt):
+    cfg = data["config"]
+    batch, length, tokens = cfg["batch"], cfg["q_len"], cfg["tokens"]
+    hq, hkv, d = cfg["num_q_heads"], cfg["num_kv_heads"], cfg["head_dim"]
+    dense = state["dense"]
+    qkv = _gemm(data["attn_input"], dense["qkv_gate"])
+    route = _attn_route(cfg) if opt["attn"] else None
+    if route is not None:
+        d2 = dict(data)
+        d2["qkv"] = qkv
+        o = (_fa3pre(d2) if route == "fa3pre" else _cluster(d2, route)).view(tokens, hq * d)
+    else:
+        o = _attn_sglang(data, qkv, state)
     if opt["o"] and tokens <= O_TRITON_MAX_M:
         attn_output = _pooler_triton(o, dense["o"], configs=O_CONFIGS)
     else:
@@ -1445,7 +2094,10 @@ def _layer(data, state, opt):
         for tensor in (topk_weights, topk_ids):
             tensor.record_stream(main_stream)
     local_ids = (topk_ids - data["local_start"]) % N_EXPERTS
-    x = state["pre_expert_norm"](expert_input)
+    if opt["prenorm"]:
+        x = _rmsnorm(expert_input, state["pre_expert_w"])
+    else:
+        x = state["pre_expert_norm"](expert_input)
     if opt["experts"] and tokens <= EXPERTS_CUSTOM_MAX_T:
         expert_output = _experts_custom(x, topk_weights, local_ids, state)
     elif opt["experts"] and tokens >= EXPERTS_BSM16_MIN_T:
@@ -1520,6 +2172,21 @@ def prepare(weights):
     except Exception as exc:  # noqa: BLE001
         print("[prep] MOE FAILED:", str(exc)[:4000], flush=True)
         opt["experts"] = False
+    global _MOD
+    try:
+        t1 = time.perf_counter()
+        from torch.utils.cpp_extension import load_inline
+        _MOD = load_inline(
+            name="attn_decode_dl1", cpp_sources=ATTN_CPP_SRC, cuda_sources=ATTN_CUDA_SRC,
+            functions=["attn_cluster", "fa3_pre", "fa3_post"],
+            extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "-std=c++20",
+                               "--expt-relaxed-constexpr"],
+            verbose=False)
+        print(f"[prep] attn compiled {time.perf_counter() - t1:.1f}s", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print("[prep] ATTN FAILED:", str(exc)[-4000:], flush=True)
+        opt["attn"] = False
+    state["pre_expert_w"] = state["pre_expert_norm"]._get_effective_weight().detach().to(torch.bfloat16).contiguous()
     print(f"[prep] builds done {time.perf_counter() - t0:.1f}s opt={opt}", flush=True)
     state["coef"] = _coefs(weights)
     try:
