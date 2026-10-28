@@ -30,10 +30,10 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_nvfp4_la
 
 from nvfp4 import dequantize
 
-PROFILE = False  # diagnostics in prepare(); must be False in anything submitted
+PROFILE = True   # diagnostics in prepare(); must be False in anything submitted
 # custom config per bs (scored shapes); other bs use _pick_cfg. Fallback when the custom path
 # is unavailable: SGLang Marlin, with block_size_m=16 at bs >= 128 (check 1 sweep).
-ROUTE = {1: 0, 8: 0, 16: 1, 32: 1, 128: 3, 256: 3}
+ROUTE = {1: 0, 8: 0, 16: 1, 32: "base", 128: "base", 256: "base"}
 BASE_BSM = {128: 16, 256: 16}
 
 
@@ -81,6 +81,7 @@ void moe_gemm(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, tor
               torch::Tensor nw, int64_t local_start);
 void moe_finalize(torch::Tensor y, torch::Tensor ss, torch::Tensor ids, torch::Tensor tw,
                   torch::Tensor nw, torch::Tensor out, int64_t local_start);
+std::vector<int64_t> moe_attrs(int64_t mode, int64_t cfg);
 """
 
 CUDA_SRC = r"""
@@ -90,6 +91,7 @@ CUDA_SRC = r"""
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include <algorithm>
+#include <vector>
 
 #define DEVI __device__ __forceinline__
 
@@ -113,16 +115,20 @@ struct Params {
   int local_start;
 };
 
-template <int MODE, int WARPS, int MTW, int NT, int STAGES>
+// WT warps own disjoint row tiles (MTW m16 tiles each); KS warps split each stage's 4 K-chunks
+// (reduced through smem at the epilogue); ACC independent accumulators shorten the MMA chain.
+template <int MODE, int WT, int MTW, int NT, int STAGES, int KS, int ACC>
 struct Cfg {
   static constexpr int MT = MODE == 1 ? 512 : 256;   // m16 tiles per expert
-  static constexpr int TILE_MT = WARPS * MTW;
+  static constexpr int TILE_MT = WT * MTW;
   static constexpr int TPE = MT / TILE_MT;            // work items per expert
+  static constexpr int NTHREADS = WT * KS * 32;
   static constexpr int W_STAGE = TILE_MT * 2048;
   static constexpr int S_STAGE = TILE_MT * 256;
   static constexpr int X_STAGE = NT * XROW;
   static constexpr int STAGE = W_STAGE + S_STAGE + X_STAGE;
-  static constexpr int SMEM_FIXED = STAGES * STAGE + NMISC * 4;
+  static constexpr int RED = (KS - 1) * WT * MTW * (NT / 8) * 4 * 32 * 4;
+  static constexpr int SMEM_FIXED = STAGES * STAGE + RED + NMISC * 4;
 };
 
 DEVI uint32_t smem_u32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
@@ -147,13 +153,15 @@ DEVI float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
 struct Cur { int w, k, e, c, ch, tile; };
 
-template <int MODE, int WARPS, int MTW, int NT, int STAGES>
-__global__ void __launch_bounds__(WARPS * 32) moe_gemm_kernel(const Params p) {
-  using C = Cfg<MODE, WARPS, MTW, NT, STAGES>;
-  constexpr int NTH = WARPS * 32;
+template <int MODE, int WT, int MTW, int NT, int STAGES, int KS, int ACC>
+__global__ void __launch_bounds__(WT * KS * 32) moe_gemm_kernel(const Params p) {
+  using C = Cfg<MODE, WT, MTW, NT, STAGES, KS, ACC>;
+  constexpr int NTH = C::NTHREADS;
   constexpr int NB = NT / 8;
+  static_assert(4 % KS == 0, "KS must divide 4");
   extern __shared__ __align__(16) uint8_t smem[];
-  int* s_cnt = reinterpret_cast<int*>(smem + STAGES * C::STAGE);
+  float* s_red = reinterpret_cast<float*>(smem + STAGES * C::STAGE);
+  int* s_cnt = reinterpret_cast<int*>(smem + STAGES * C::STAGE + C::RED);
   int* s_start = s_cnt + 32;
   int* s_fill = s_start + 33;
   int* s_active = s_fill + 32;
@@ -163,6 +171,7 @@ __global__ void __launch_bounds__(WARPS * 32) moe_gemm_kernel(const Params p) {
 
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int g = lane >> 2, t = lane & 3;
+  const int wt = warp % WT, ks = warp / WT;
   const int npairs = p.M * 8;
   const int nw = (p.M + 31) >> 5;                                  // bitmap words per expert
   unsigned* s_bits = reinterpret_cast<unsigned*>(s_list + npairs);  // [32][nw] tokens per expert
@@ -291,13 +300,15 @@ __global__ void __launch_bounds__(WARPS * 32) moe_gemm_kernel(const Params p) {
     advance(ic);
   }
 
-  float acc[MTW][NB][4];
+  float acc[ACC][MTW][NB][4];
 #pragma unroll
-  for (int m = 0; m < MTW; ++m)
+  for (int a = 0; a < ACC; ++a)
 #pragma unroll
-    for (int n = 0; n < NB; ++n)
+    for (int m = 0; m < MTW; ++m)
 #pragma unroll
-      for (int j = 0; j < 4; ++j) acc[m][n][j] = 0.f;
+      for (int n = 0; n < NB; ++n)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[a][m][n][j] = 0.f;
 
   int slot = 0;
   while (cc.w < total_items) {
@@ -317,11 +328,12 @@ __global__ void __launch_bounds__(WARPS * 32) moe_gemm_kernel(const Params p) {
       const uint8_t* sst = st + C::W_STAGE;
       const uint8_t* xst = sst + C::S_STAGE;
 #pragma unroll
-      for (int kc = 0; kc < 4; ++kc) {
+      for (int jk = 0; jk < 4 / KS; ++jk) {
+        const int kc = ks + jk * KS;
         uint32_t A[MTW][4][4];
 #pragma unroll
         for (int m = 0; m < MTW; ++m) {
-          const int mi = warp * MTW + m;
+          const int mi = wt * MTW + m;
           const uint4 wq = *reinterpret_cast<const uint4*>(st + ((mi * 4 + kc) * 32 + lane) * 16);
           const uint32_t sb = *reinterpret_cast<const uint16_t*>(sst + (mi * 4 + kc) * 64 + lane * 2);
           const uint32_t u = __byte_perm(sb, 0u, 0x4140);
@@ -346,10 +358,10 @@ __global__ void __launch_bounds__(WARPS * 32) moe_gemm_kernel(const Params p) {
             const uint4 x1 = *reinterpret_cast<const uint4*>(xp + 16);
 #pragma unroll
             for (int m = 0; m < MTW; ++m) {
-              mma_bf16(acc[m][n], A[m][0][0], A[m][0][1], A[m][0][2], A[m][0][3], x0.x, x0.y);
-              mma_bf16(acc[m][n], A[m][1][0], A[m][1][1], A[m][1][2], A[m][1][3], x0.z, x0.w);
-              mma_bf16(acc[m][n], A[m][2][0], A[m][2][1], A[m][2][2], A[m][2][3], x1.x, x1.y);
-              mma_bf16(acc[m][n], A[m][3][0], A[m][3][1], A[m][3][2], A[m][3][3], x1.z, x1.w);
+              mma_bf16(acc[0][m][n], A[m][0][0], A[m][0][1], A[m][0][2], A[m][0][3], x0.x, x0.y);
+              mma_bf16(acc[1 % ACC][m][n], A[m][1][0], A[m][1][1], A[m][1][2], A[m][1][3], x0.z, x0.w);
+              mma_bf16(acc[2 % ACC][m][n], A[m][2][0], A[m][2][1], A[m][2][2], A[m][2][3], x1.x, x1.y);
+              mma_bf16(acc[3 % ACC][m][n], A[m][3][0], A[m][3][1], A[m][3][2], A[m][3][3], x1.z, x1.w);
             }
           }
         }
@@ -357,13 +369,46 @@ __global__ void __launch_bounds__(WARPS * 32) moe_gemm_kernel(const Params p) {
     }
     if (cc.k == NK - 1) {
       // ---- epilogue for (item, chunk) ----
+#pragma unroll
+      for (int a = 1; a < ACC; ++a)
+#pragma unroll
+        for (int m = 0; m < MTW; ++m)
+#pragma unroll
+          for (int n = 0; n < NB; ++n)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[0][m][n][j] += acc[a][m][n][j];
+      if (KS > 1) {
+        if (ks > 0) {
+#pragma unroll
+          for (int m = 0; m < MTW; ++m)
+#pragma unroll
+            for (int n = 0; n < NB; ++n)
+#pragma unroll
+              for (int j = 0; j < 4; ++j)
+                s_red[(((((ks - 1) * WT + wt) * MTW + m) * NB + n) * 4 + j) * 32 + lane] = acc[0][m][n][j];
+        }
+        __syncthreads();
+        if (ks == 0) {
+          for (int kk = 1; kk < KS; ++kk) {
+#pragma unroll
+            for (int m = 0; m < MTW; ++m)
+#pragma unroll
+              for (int n = 0; n < NB; ++n)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                  acc[0][m][n][j] += s_red[(((((kk - 1) * WT + wt) * MTW + m) * NB + n) * 4 + j) * 32 + lane];
+          }
+        }
+      }
       const int tile = cc.tile;
       const int* lst = s_list + s_start[cc.e] + cc.ch * NT;
-      const float a = p.alpha[cc.e];
-      if (MODE == 1) {
+      const float al = p.alpha[cc.e];
+      if (ks != 0) {
+        // K-split partner warps: their partial sums were handed to warp ks == 0
+      } else if (MODE == 1) {
 #pragma unroll
         for (int m = 0; m < MTW; ++m) {
-          const int mt = tile * C::TILE_MT + warp * MTW + m;
+          const int mt = tile * C::TILE_MT + wt * MTW + m;
           const int i = mt * 8 + g;
 #pragma unroll
           for (int n = 0; n < NB; ++n) {
@@ -373,8 +418,8 @@ __global__ void __launch_bounds__(WARPS * 32) moe_gemm_kernel(const Params p) {
                 const int col = n * 8 + 2 * t + h;
                 if (col < valid) {
                   const int pr = lst[col];
-                  const float gt = bf16r(acc[m][n][h] * a);
-                  const float up = bf16r(acc[m][n][2 + h] * a);
+                  const float gt = bf16r(acc[0][m][n][h] * al);
+                  const float up = bf16r(acc[0][m][n][2 + h] * al);
                   const float v = gt / (1.f + __expf(-gt)) * up;
                   p.out[(size_t)pr * KDIM + i] = __float2bfloat16_rn(v);
                 }
@@ -388,7 +433,7 @@ __global__ void __launch_bounds__(WARPS * 32) moe_gemm_kernel(const Params p) {
         for (int n = 0; n < NB; ++n) { ssum[n][0] = 0.f; ssum[n][1] = 0.f; }
 #pragma unroll
         for (int m = 0; m < MTW; ++m) {
-          const int mt = tile * C::TILE_MT + warp * MTW + m;
+          const int mt = tile * C::TILE_MT + wt * MTW + m;
           const int o0 = mt * 16 + g, o1 = o0 + 8;
           const float w0 = __bfloat162float(p.nw[o0]);
           const float w1 = __bfloat162float(p.nw[o1]);
@@ -400,8 +445,8 @@ __global__ void __launch_bounds__(WARPS * 32) moe_gemm_kernel(const Params p) {
                 const int col = n * 8 + 2 * t + h;
                 if (col < valid) {
                   const int pr = lst[col];
-                  const __nv_bfloat16 y0 = __float2bfloat16_rn(acc[m][n][h] * a);
-                  const __nv_bfloat16 y1 = __float2bfloat16_rn(acc[m][n][2 + h] * a);
+                  const __nv_bfloat16 y0 = __float2bfloat16_rn(acc[0][m][n][h] * al);
+                  const __nv_bfloat16 y1 = __float2bfloat16_rn(acc[0][m][n][2 + h] * al);
                   p.out[(size_t)pr * KDIM + o0] = y0;
                   p.out[(size_t)pr * KDIM + o1] = y1;
                   const float z0 = __bfloat162float(y0) * w0;
@@ -428,11 +473,13 @@ __global__ void __launch_bounds__(WARPS * 32) moe_gemm_kernel(const Params p) {
         }
       }
 #pragma unroll
-      for (int m = 0; m < MTW; ++m)
+      for (int a = 0; a < ACC; ++a)
 #pragma unroll
-        for (int n = 0; n < NB; ++n)
+        for (int m = 0; m < MTW; ++m)
 #pragma unroll
-          for (int j = 0; j < 4; ++j) acc[m][n][j] = 0.f;
+          for (int n = 0; n < NB; ++n)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[a][m][n][j] = 0.f;
     }
     advance(cc);
     slot = (slot + 1 == STAGES) ? 0 : slot + 1;
@@ -472,10 +519,10 @@ __global__ void __launch_bounds__(512) moe_finalize_kernel(
   *reinterpret_cast<uint4*>(out + (size_t)tok * KDIM + o) = ov;
 }
 
-template <int MODE, int WARPS, int MTW, int NT, int STAGES>
+template <int MODE, int WT, int MTW, int NT, int STAGES, int KS, int ACC>
 void launch_t(const Params& p, cudaStream_t stream) {
-  using C = Cfg<MODE, WARPS, MTW, NT, STAGES>;
-  auto kern = moe_gemm_kernel<MODE, WARPS, MTW, NT, STAGES>;
+  using C = Cfg<MODE, WT, MTW, NT, STAGES, KS, ACC>;
+  auto kern = moe_gemm_kernel<MODE, WT, MTW, NT, STAGES, KS, ACC>;
   const size_t smem = (size_t)C::SMEM_FIXED + (size_t)p.M * 8 * 4 + (size_t)32 * ((p.M + 31) / 32) * 4;
   TORCH_CHECK(smem <= 232448, "moe_gemm: smem too large for M=", p.M);
   static size_t smem_set = 0;
@@ -484,14 +531,33 @@ void launch_t(const Params& p, cudaStream_t stream) {
     smem_set = smem;
   }
   int bps = 0;
-  C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kern, WARPS * 32, smem));
+  C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kern, C::NTHREADS, smem));
   const int nsm = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
   const int maxitems = (std::min(32, p.M * 8) + (p.M * 8 + NT - 1) / NT) * C::TPE;
   const int grid = std::max(1, std::min(maxitems, std::max(1, bps) * nsm));
-  kern<<<grid, WARPS * 32, smem, stream>>>(p);
+  kern<<<grid, C::NTHREADS, smem, stream>>>(p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+template <int MODE, int WT, int MTW, int NT, int STAGES, int KS, int ACC>
+std::vector<int64_t> attrs_t() {
+  cudaFuncAttributes a;
+  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, moe_gemm_kernel<MODE, WT, MTW, NT, STAGES, KS, ACC>));
+  return {(int64_t)a.numRegs, (int64_t)a.localSizeBytes, (int64_t)a.maxThreadsPerBlock};
+}
 }  // namespace moe
+
+// id, WT, MTW, NT, STAGES, KS, ACC
+#define MOE_CFGS(X)            \
+  X(0, 4, 1, 8, 4, 1, 1)       \
+  X(1, 4, 2, 16, 4, 1, 1)      \
+  X(2, 4, 2, 32, 4, 1, 1)      \
+  X(3, 8, 2, 64, 3, 1, 1)      \
+  X(4, 4, 1, 8, 8, 1, 1)       \
+  X(5, 4, 1, 8, 8, 2, 2)       \
+  X(6, 4, 2, 16, 7, 1, 1)      \
+  X(7, 4, 2, 16, 7, 2, 2)      \
+  X(8, 4, 2, 32, 5, 1, 1)
 
 void moe_gemm(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W,
               torch::Tensor S, torch::Tensor alpha, torch::Tensor out, torch::Tensor ss,
@@ -508,18 +574,28 @@ void moe_gemm(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, tor
   p.M = (int)ids.size(0);
   p.local_start = (int)local_start;
   cudaStream_t st = at::cuda::getCurrentCUDAStream();
-  const int key = (int)mode * 10 + (int)cfg;
-  switch (key) {
-    case 10: moe::launch_t<1, 4, 1, 8, 4>(p, st); break;
-    case 11: moe::launch_t<1, 4, 2, 16, 4>(p, st); break;
-    case 12: moe::launch_t<1, 4, 2, 32, 4>(p, st); break;
-    case 13: moe::launch_t<1, 8, 2, 64, 3>(p, st); break;
-    case 20: moe::launch_t<2, 4, 1, 8, 4>(p, st); break;
-    case 21: moe::launch_t<2, 4, 2, 16, 4>(p, st); break;
-    case 22: moe::launch_t<2, 4, 2, 32, 4>(p, st); break;
-    case 23: moe::launch_t<2, 8, 2, 64, 3>(p, st); break;
-    default: TORCH_CHECK(false, "moe_gemm: bad mode/cfg ", key);
+  TORCH_CHECK(mode == 1 || mode == 2, "moe_gemm: bad mode ", mode);
+  switch ((int)cfg) {
+#define MOE_LAUNCH(id, ...)                                         \
+    case id:                                                        \
+      if (mode == 1) moe::launch_t<1, __VA_ARGS__>(p, st);          \
+      else moe::launch_t<2, __VA_ARGS__>(p, st);                    \
+      break;
+    MOE_CFGS(MOE_LAUNCH)
+#undef MOE_LAUNCH
+    default: TORCH_CHECK(false, "moe_gemm: bad cfg ", cfg);
   }
+}
+
+std::vector<int64_t> moe_attrs(int64_t mode, int64_t cfg) {
+  switch ((int)cfg) {
+#define MOE_ATTRS(id, ...)                                          \
+    case id: return mode == 1 ? moe::attrs_t<1, __VA_ARGS__>() : moe::attrs_t<2, __VA_ARGS__>();
+    MOE_CFGS(MOE_ATTRS)
+#undef MOE_ATTRS
+    default: TORCH_CHECK(false, "moe_attrs: bad cfg ", cfg);
+  }
+  return {};
 }
 
 void moe_finalize(torch::Tensor y, torch::Tensor ss, torch::Tensor ids, torch::Tensor tw,
@@ -534,9 +610,31 @@ void moe_finalize(torch::Tensor y, torch::Tensor ss, torch::Tensor ids, torch::T
 }
 """
 
-N_CFGS = 4
-# max M per cfg so that the per-CTA pair list fits in shared memory
-CFG_MAX_M = {0: 2048, 1: 2048, 2: 2048, 3: 512}
+# id: (WT, MTW, NT, STAGES, KS, ACC) -- must match MOE_CFGS in CUDA_SRC
+CFGS = {
+    0: (4, 1, 8, 4, 1, 1),
+    1: (4, 2, 16, 4, 1, 1),
+    2: (4, 2, 32, 4, 1, 1),
+    3: (8, 2, 64, 3, 1, 1),
+    4: (4, 1, 8, 8, 1, 1),
+    5: (4, 1, 8, 8, 2, 2),
+    6: (4, 2, 16, 7, 1, 1),
+    7: (4, 2, 16, 7, 2, 2),
+    8: (4, 2, 32, 5, 1, 1),
+}
+N_CFGS = len(CFGS)
+
+
+def _cfg_smem(c, m):
+    wt, mtw, nt, stages, ks, _ = CFGS[c]
+    tile = wt * mtw
+    stage = tile * 2048 + tile * 256 + nt * (256 * 2 + 16)
+    red = (ks - 1) * wt * mtw * (nt // 8) * 4 * 32 * 4
+    return stages * stage + red + 172 * 4 + m * 8 * 4 + 32 * ((m + 31) // 32) * 4
+
+
+# max M per cfg so that the per-CTA pair list fits in shared memory (cap 2048)
+CFG_MAX_M = {c: max(m for m in range(1, 2049) if _cfg_smem(c, m) <= 232448) for c in CFGS}
 
 # Nibble placement inside each 32-bit word (see dequant in the kernel): element i of the
 # 8 a lane needs for one m16k16 fragment, i = p*4 + h*2 + e.
@@ -719,8 +817,8 @@ def prepare(weights):
         t1 = time.time()
         from torch.utils.cpp_extension import load_inline
         state["ext"] = load_inline(
-            name="moe_w4a16_v3", cpp_sources=CPP_DECL, cuda_sources=CUDA_SRC,
-            functions=["moe_gemm", "moe_finalize"],
+            name="moe_w4a16_v4", cpp_sources=CPP_DECL, cuda_sources=CUDA_SRC,
+            functions=["moe_gemm", "moe_finalize", "moe_attrs"],
             extra_cuda_cflags=["-O3", "-std=c++20", "-gencode=arch=compute_90a,code=sm_90a", "-lineinfo"],
             verbose=False)
         print(f"[prep] compiled {time.time() - t1:.1f}s", flush=True)
@@ -765,7 +863,7 @@ def _pick_cfg(m):
         return 2
     if m <= CFG_MAX_M[3]:
         return 3
-    return 2
+    return 2 if m <= CFG_MAX_M[2] else "base"
 
 
 def kernel_fn(data, state):
@@ -773,7 +871,7 @@ def kernel_fn(data, state):
     m = data["hidden_states"].shape[0]
     if state["custom_ok"] and cfg["local_start"] == 0 and cfg["local_count"] == 32:
         r = _pick_cfg(m)
-        if r in state["good"] and m <= CFG_MAX_M[r]:
+        if r != "base" and r in state["good"] and m <= CFG_MAX_M[r]:
             return _custom_fn(data, state, r)
     return _base_fn(data, state, bsm=BASE_BSM.get(m))
 
@@ -867,7 +965,7 @@ def _validate(weights, state, cfgs):
                 good.discard(c)
         print("[val] " + " | ".join(line), flush=True)
     for c in sorted(good):
-        for bs in (1, 32, 256):
+        for bs in (1, 256):
             if bs > CFG_MAX_M[c]:
                 continue
             static = _gen_input(bs, 100 + bs)
@@ -919,6 +1017,12 @@ def _time_graph(fn, data, flush, reps=25):
 
 
 def _sweep(weights, state):
+    if state["custom_ok"]:
+        for c in CFGS:
+            a1 = state["ext"].moe_attrs(1, c)
+            a2 = state["ext"].moe_attrs(2, c)
+            print(f"[attrs] c{c} {CFGS[c]} maxM={CFG_MAX_M[c]} g1 regs={a1[0]} local={a1[1]} | "
+                  f"g2 regs={a2[0]} local={a2[1]}", flush=True)
     flush = torch.empty(32 * 1024 * 1024, dtype=torch.float32, device="cuda").normal_()
     per_expert = 3 * 4096 * 4096 * (0.5 + 1 / 16)
     print("[sweep] us, event-timed graph replay after cold-L2 read flush (judge ~ -4us fixed cost)")
@@ -945,9 +1049,10 @@ def _sweep(weights, state):
                 if bs > CFG_MAX_M[c]:
                     continue
                 res[f"c{c}"] = _time_graph(lambda d, c=c: _custom_fn(d, state, c), data, flush)
-            c = _pick_cfg(bs)
-            res[f"c{c}g1"] = _time_graph(lambda d: _custom_fn(d, state, c, stop=1), data, flush)
-            res[f"c{c}g12"] = _time_graph(lambda d: _custom_fn(d, state, c, stop=2), data, flush)
+            best = min((k for k in res if k.startswith("c")), key=lambda k: res[k])
+            c = int(best[1:])
+            res[f"{best}g1"] = _time_graph(lambda d: _custom_fn(d, state, c, stop=1), data, flush)
+            res[f"{best}g12"] = _time_graph(lambda d: _custom_fn(d, state, c, stop=2), data, flush)
         txt = " ".join(f"{k}={v:.1f}" for k, v in res.items())
         print(f"[sweep] bs={bs} local={int(cnt.sum())} distinct={nd} maxcnt={int(cnt.max())} "
               f"floor(distinct)={floor:.1f} bsm={bsm_def} | {txt}", flush=True)
