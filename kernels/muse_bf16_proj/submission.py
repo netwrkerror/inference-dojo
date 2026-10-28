@@ -45,13 +45,19 @@ SKINNY_CONFIGS = {
     # name: N, K, N_TILE, SPLIT_K, CLUSTER, MAX_M, PLANES, OUT_BF16
     # 4 N-tiles x 32 K-splits = 128 CTAs, 16 clusters; each CTA streams 64 KB of hi/lo.
     "router": dict(n=256, k=8192, n_tile=64, split_k=32, cluster=8, max_m=32, planes=2, out_bf16=False),
+    # Same, without a cluster: one last-arriving CTA per N-tile reduces all 32 partials (v4's scheme).
+    # At m<=8 the reduce is short and two cluster syncs cost more than they save (c99ab6d3808b4994).
+    "router_small": dict(n=256, k=8192, n_tile=64, split_k=32, cluster=1, max_m=16, planes=2, out_bf16=False),
     # Unpooler's first 1024 rows (m<=8): 16 N-tiles x 8 K-splits = 128 CTAs; one cluster per N-tile.
     "unpool_slice": dict(n=1024, k=4096, n_tile=64, split_k=8, cluster=8, max_m=16, planes=1, out_bf16=True),
 }
-# Router at m <= ROUTER_SKINNY_MAX_M uses the skinny kernel; above it the [hi|lo] cuBLAS GEMM.
+SKINNY_PREFIXES = {"router": "ROUTER", "router_small": "ROUTER_SMALL", "unpool_slice": "UNPOOL_SLICE"}
+# Router: m <= ROUTER_SMALL_MAX_M on router_small, then the cluster version up to ROUTER_SKINNY_MAX_M,
+# then the [hi|lo] cuBLAS GEMM.
+ROUTER_SMALL_MAX_M = 8
 ROUTER_SKINNY_MAX_M = 32
-# Unpooler slice (m <= 8) on the skinny kernel: validated in prepare(), not routed yet.
-UNPOOL_SKINNY_ROUTE = False
+# Unpooler slice (m <= 8) on the skinny kernel.
+UNPOOL_SKINNY_ROUTE = True
 
 SKINNY_CUDA = r"""
 #include <cuda_runtime.h>
@@ -118,8 +124,10 @@ skinny_kernel(const uint32_t* __restrict__ x, const uint4* __restrict__ w, void*
   }
   __syncthreads();
 
-  // The m16 tiles share each weight fragment; hi and lo accumulate into one FP32 accumulator.
-  float acc[kMTiles][4] = {};
+  // The m16 tiles share each weight fragment. Two planes (hi/lo) accumulate into one FP32 accumulator;
+  // one plane alternates two accumulators by step parity to halve the dependent mma chain.
+  constexpr int kAccs = kPlanes == 1 ? 2 : 1;
+  float acc[kMTiles][kAccs][4] = {};
 #pragma unroll
   for (int s = 0; s < kSteps; ++s) {
     uint32_t b0, b1;
@@ -136,8 +144,8 @@ skinny_kernel(const uint32_t* __restrict__ x, const uint4* __restrict__ w, void*
         const uint32_t* r0 = xs + (mt * 16 + g) * kXStride + s * 8;
         const uint32_t* r1 = r0 + 8 * kXStride;
         const uint32_t a0 = r0[t], a1 = r1[t], a2 = r0[t + 4], a3 = r1[t + 4];
-        mma_bf16_16816(acc[mt], a0, a1, a2, a3, b0, b1);
-        if constexpr (kPlanes == 2) mma_bf16_16816(acc[mt], a0, a1, a2, a3, wv[s].z, wv[s].w);
+        mma_bf16_16816(acc[mt][s % kAccs], a0, a1, a2, a3, b0, b1);
+        if constexpr (kPlanes == 2) mma_bf16_16816(acc[mt][0], a0, a1, a2, a3, wv[s].z, wv[s].w);
       }
     }
   }
@@ -145,9 +153,12 @@ skinny_kernel(const uint32_t* __restrict__ x, const uint4* __restrict__ w, void*
   const int col = warp * 8 + 2 * t;
 #pragma unroll
   for (int mt = 0; mt < kMTiles; ++mt) {
+    float c[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) c[j] = kAccs == 2 ? acc[mt][0][j] + acc[mt][kAccs - 1][j] : acc[mt][0][j];
     const int r = mt * 16 + g;
-    if (r < m) *reinterpret_cast<float2*>(pbuf + r * kNTile + col) = make_float2(acc[mt][0], acc[mt][1]);
-    if (r + 8 < m) *reinterpret_cast<float2*>(pbuf + (r + 8) * kNTile + col) = make_float2(acc[mt][2], acc[mt][3]);
+    if (r < m) *reinterpret_cast<float2*>(pbuf + r * kNTile + col) = make_float2(c[0], c[1]);
+    if (r + 8 < m) *reinterpret_cast<float2*>(pbuf + (r + 8) * kNTile + col) = make_float2(c[2], c[3]);
   }
   // Every CTA's partial is complete and visible to its cluster before anyone reads it.
   cluster.sync();
@@ -228,6 +239,12 @@ void launch_skinny_router(const void* x, const void* w, void* out, float* partia
       x, w, out, partials, counters, m, stream);
 }
 
+void launch_skinny_router_small(const void* x, const void* w, void* out, float* partials, int* counters, int m,
+                                cudaStream_t stream) {
+  launch_skinny<ROUTER_SMALL_N, ROUTER_SMALL_K, ROUTER_SMALL_N_TILE, ROUTER_SMALL_SPLIT_K, ROUTER_SMALL_CLUSTER,
+                ROUTER_SMALL_MAX_M, 2, false>(x, w, out, partials, counters, m, stream);
+}
+
 void launch_skinny_unpool_slice(const void* x, const void* w, void* out, float* partials, int* counters, int m,
                                 cudaStream_t stream) {
   launch_skinny<UNPOOL_SLICE_N, UNPOOL_SLICE_K, UNPOOL_SLICE_N_TILE, UNPOOL_SLICE_SPLIT_K, UNPOOL_SLICE_CLUSTER,
@@ -240,6 +257,8 @@ SKINNY_CPP = r"""
 
 void launch_skinny_router(const void* x, const void* w, void* out, float* partials, int* counters, int m,
                           cudaStream_t stream);
+void launch_skinny_router_small(const void* x, const void* w, void* out, float* partials, int* counters, int m,
+                                cudaStream_t stream);
 void launch_skinny_unpool_slice(const void* x, const void* w, void* out, float* partials, int* counters, int m,
                                 cudaStream_t stream);
 
@@ -256,6 +275,14 @@ torch::Tensor skinny_router(torch::Tensor x, torch::Tensor w, torch::Tensor part
   return out;
 }
 
+torch::Tensor skinny_router_small(torch::Tensor x, torch::Tensor w, torch::Tensor partials, torch::Tensor counters) {
+  check_x(x, ROUTER_SMALL_MAX_M, ROUTER_SMALL_K);
+  auto out = torch::empty({x.size(0), ROUTER_SMALL_N}, x.options().dtype(torch::kFloat32));
+  launch_skinny_router_small(x.data_ptr(), w.data_ptr(), out.data_ptr(), partials.data_ptr<float>(),
+                             counters.data_ptr<int>(), static_cast<int>(x.size(0)), at::cuda::getCurrentCUDAStream());
+  return out;
+}
+
 torch::Tensor skinny_unpool_slice(torch::Tensor x, torch::Tensor w, torch::Tensor partials, torch::Tensor counters) {
   check_x(x, UNPOOL_SLICE_MAX_M, UNPOOL_SLICE_K);
   auto out = torch::empty({x.size(0), UNPOOL_SLICE_N}, x.options());
@@ -268,7 +295,7 @@ torch::Tensor skinny_unpool_slice(torch::Tensor x, torch::Tensor w, torch::Tenso
 
 def _skinny_defines() -> list:
     defines = []
-    for name, prefix in (("router", "ROUTER"), ("unpool_slice", "UNPOOL_SLICE")):
+    for name, prefix in SKINNY_PREFIXES.items():
         c = SKINNY_CONFIGS[name]
         defines += [f"-D{prefix}_N={c['n']}", f"-D{prefix}_K={c['k']}", f"-D{prefix}_N_TILE={c['n_tile']}",
                     f"-D{prefix}_SPLIT_K={c['split_k']}", f"-D{prefix}_CLUSTER={c['cluster']}",
@@ -282,7 +309,7 @@ def _build_skinny_module():
     t0 = time.perf_counter()
     mod = cpp_extension.load_inline(
         name=f"muse_skinny_{tag}", cpp_sources=SKINNY_CPP, cuda_sources=SKINNY_CUDA,
-        functions=["skinny_router", "skinny_unpool_slice"], extra_cflags=["-O3", *defines],
+        functions=["skinny_router", "skinny_router_small", "skinny_unpool_slice"], extra_cflags=["-O3", *defines],
         extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "-Xptxas", "-v", *defines],
         verbose=False)
     print(f"[skinny] load_inline build {time.perf_counter() - t0:.1f} s", flush=True)
@@ -312,6 +339,10 @@ def _skinny_workspace(cfg: dict) -> tuple:
 
 def _router_skinny(x: torch.Tensor, state: dict) -> torch.Tensor:
     return state["skinny_mod"].skinny_router(x, state["router_packed"], *state["router_ws"])
+
+
+def _router_small_skinny(x: torch.Tensor, state: dict) -> torch.Tensor:
+    return state["skinny_mod"].skinny_router_small(x, state["router_packed"], *state["router_small_ws"])
 
 
 def _unpool_slice_skinny(x: torch.Tensor, state: dict) -> torch.Tensor:
@@ -352,7 +383,13 @@ POOLER_TRITON_MAX_M = 16
 # One fixed config per token bucket (BLOCK_T = m padded to a tl.dot-legal 16 or 32).
 # BLOCK_M = weight rows per CTA; N / BLOCK_M CTAs, each streaming BLOCK_M x K of W with no split-K.
 POOLER_CONFIGS = {
-    16: dict(BLOCK_M=32, BLOCK_K=256, num_stages=4, num_warps=4),
+    16: dict(BLOCK_M=32, BLOCK_K=512, num_stages=4, num_warps=4),
+}
+# The o projection (N=8192, K=1024) on the same kernel at m <= O_TRITON_MAX_M: 64-row tiles, 128 CTAs.
+O_TRITON_MAX_M = 32
+O_CONFIGS = {
+    16: dict(BLOCK_M=64, BLOCK_K=256, num_stages=4, num_warps=4),
+    32: dict(BLOCK_M=64, BLOCK_K=256, num_stages=4, num_warps=4),
 }
 # Sweep configs in prepare(), print cuBLAS's grids and Triton's Hopper features (diagnostics only).
 POOLER_PROFILE = False
@@ -388,17 +425,17 @@ def _pooler_bucket(m: int) -> int:
 
 
 def _pooler_launch(x: torch.Tensor, w: torch.Tensor, cfg: dict):
-    m = x.shape[0]
+    m, (n, k) = x.shape[0], w.shape
     bucket = _pooler_bucket(m)
-    out = torch.empty((m, POOLER_N), dtype=torch.bfloat16, device=x.device)
-    compiled = _pooler_kernel[(POOLER_N // cfg["BLOCK_M"],)](
-        w, x, out, m, N=POOLER_N, K=POOLER_K, BLOCK_M=cfg["BLOCK_M"], BLOCK_T=bucket, BLOCK_K=cfg["BLOCK_K"],
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    compiled = _pooler_kernel[(n // cfg["BLOCK_M"],)](
+        w, x, out, m, N=n, K=k, BLOCK_M=cfg["BLOCK_M"], BLOCK_T=bucket, BLOCK_K=cfg["BLOCK_K"],
         num_stages=cfg["num_stages"], num_warps=cfg["num_warps"])
     return out, compiled
 
 
-def _pooler_triton(x: torch.Tensor, w: torch.Tensor, cfg: dict = None) -> torch.Tensor:
-    return _pooler_launch(x, w, cfg or POOLER_CONFIGS[_pooler_bucket(x.shape[0])])[0]
+def _pooler_triton(x: torch.Tensor, w: torch.Tensor, cfg: dict = None, configs: dict = None) -> torch.Tensor:
+    return _pooler_launch(x, w, cfg or (configs or POOLER_CONFIGS)[_pooler_bucket(x.shape[0])])[0]
 
 
 def _pooler_check(out: torch.Tensor, x: torch.Tensor, w: torch.Tensor, what: str) -> tuple:
@@ -410,30 +447,31 @@ def _pooler_check(out: torch.Tensor, x: torch.Tensor, w: torch.Tensor, what: str
     return err, probe
 
 
-def _pooler_input(m: int, gen: torch.Generator, rep: int = 0) -> torch.Tensor:
+def _pooler_input(m: int, gen: torch.Generator, rep: int = 0, k: int = POOLER_K) -> torch.Tensor:
     """Fresh contiguous [m, K] bf16, as generate_input makes them; row 0 is a probe (one power of two)."""
-    x = torch.randn(m, POOLER_K, generator=gen, device="cuda")
+    x = torch.randn(m, k, generator=gen, device="cuda")
     x[0].zero_()
-    x[0, (rep * 1237 + 11) % POOLER_K] = 2.0 ** (3 + rep % 5)
+    x[0, (rep * 1237 + 11) % k] = 2.0 ** (3 + rep % 5)
     return x.to(torch.bfloat16)
 
 
-def _validate_pooler(w: torch.Tensor) -> None:
+def _validate_pooler(w: torch.Tensor, configs: dict = None, ms: tuple = (1, 7, 8, 16), what: str = "pooler") -> None:
     """Compile every token bucket and replay each as a CUDA graph on fresh inputs, before any capture."""
     gen = torch.Generator(device="cuda").manual_seed(5150)
-    for m in (1, 7, 8, 16):
-        x = _pooler_input(m, gen)
-        _pooler_check(_pooler_triton(x, w), x, w, f"eager m={m}")
+    k = w.shape[1]
+    for m in ms:
+        x = _pooler_input(m, gen, k=k)
+        _pooler_check(_pooler_triton(x, w, configs=configs), x, w, f"{what} eager m={m}")
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            out = _pooler_triton(x, w)
+            out = _pooler_triton(x, w, configs=configs)
         errs = []
         for rep in range(5):
-            x.copy_(_pooler_input(m, gen, rep))
+            x.copy_(_pooler_input(m, gen, rep, k=k))
             graph.replay()
-            errs.append(_pooler_check(out, x, w, f"graph m={m} rep={rep}"))
-        print(f"[pooler] m={m}: graph replays (rel err, probe) max {max(e for e, _ in errs):.1e}, "
+            errs.append(_pooler_check(out, x, w, f"{what} graph m={m} rep={rep}"))
+        print(f"[{what}] m={m}: graph replays (rel err, probe) max {max(e for e, _ in errs):.1e}, "
               f"{max(p for _, p in errs):.1e}", flush=True)
 
 
@@ -630,6 +668,11 @@ def prepare(weights: Weights) -> dict:
     state["router_ws"] = _skinny_workspace(SKINNY_CONFIGS["router"])
     _validate_graph(lambda x: _router_skinny(x, state), router, (1, 8, 16, 17, 32), SKINNY_CONFIGS["router"]["k"],
                     tol=5e-5, probe_tol=1e-4, what="router skinny")
+    # router_small shares router's packed weights (same N-tile and split-K), with its own workspace.
+    assert all(SKINNY_CONFIGS["router_small"][f] == SKINNY_CONFIGS["router"][f] for f in ("n", "k", "n_tile", "split_k"))
+    state["router_small_ws"] = _skinny_workspace(SKINNY_CONFIGS["router_small"])
+    _validate_graph(lambda x: _router_small_skinny(x, state), router, (1, 5, 8, 16), SKINNY_CONFIGS["router"]["k"],
+                    tol=5e-5, probe_tol=1e-4, what="router small skinny")
     unpool_slice = weights["unpooler"][: SKINNY_CONFIGS["unpool_slice"]["n"]]
     state["unpool_slice_packed"] = _pack_skinny([unpool_slice], SKINNY_CONFIGS["unpool_slice"])
     state["unpool_slice_ws"] = _skinny_workspace(SKINNY_CONFIGS["unpool_slice"])
@@ -639,7 +682,8 @@ def prepare(weights: Weights) -> dict:
     state["pooler_kn"] = weights["pooler"].t().contiguous()
     t0 = time.perf_counter()
     _validate_pooler(weights["pooler"])
-    print(f"[pooler] compile + validate {time.perf_counter() - t0:.1f} s", flush=True)
+    _validate_pooler(weights["o"], configs=O_CONFIGS, ms=(1, 7, 8, 16, 17, 32), what="o")
+    print(f"[pooler, o] compile + validate {time.perf_counter() - t0:.1f} s", flush=True)
     if POOLER_PROFILE:
         try:
             _report_cublas_pooler_grids(weights["pooler"])
@@ -657,6 +701,8 @@ def kernel_fn(data: Inputs, state: dict) -> torch.Tensor:
     """Return x @ W[:n].T, where W is weights[config["layer"]]: bfloat16, or float32 for the router."""
     x, layer = data["x"], data["config"]["layer"]
     if layer == "router":
+        if x.shape[0] <= ROUTER_SMALL_MAX_M:
+            return _router_small_skinny(x, state)
         if x.shape[0] <= ROUTER_SKINNY_MAX_M:
             return _router_skinny(x, state)
         n = data["config"]["n"]
@@ -666,6 +712,8 @@ def kernel_fn(data: Inputs, state: dict) -> torch.Tensor:
         if x.shape[0] <= POOLER_TRITON_MAX_M:
             return _pooler_triton(x, state["pooler"])
         return x @ state["pooler_kn"]
+    if layer == "o" and x.shape[0] <= O_TRITON_MAX_M:
+        return _pooler_triton(x, state["o"], configs=O_CONFIGS)
     if layer == "unpooler" and UNPOOL_SKINNY_ROUTE and x.shape[0] <= SKINNY_CONFIGS["unpool_slice"]["max_m"] \
             and data["config"]["n"] == SKINNY_CONFIGS["unpool_slice"]["n"]:
         return _unpool_slice_skinny(x, state)
