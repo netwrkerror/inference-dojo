@@ -30,10 +30,10 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_nvfp4_la
 
 from nvfp4 import dequantize
 
-PROFILE = True   # diagnostics in prepare(); must be False in anything submitted
+PROFILE = False  # diagnostics in prepare(); must be False in anything submitted
 # custom config per bs (scored shapes); other bs use _pick_cfg. Fallback when the custom path
 # is unavailable: SGLang Marlin, with block_size_m=16 at bs >= 128 (check 1 sweep).
-ROUTE = {1: 0, 8: 0, 16: 1, 32: "base", 128: "base", 256: "base"}
+ROUTE = {1: 10, 8: 10, 16: 10, 32: "base", 128: "base", 256: "base"}
 BASE_BSM = {128: 16, 256: 16}
 
 
@@ -876,15 +876,11 @@ def prepare(weights):
 def _pick_cfg(m):
     if m in ROUTE:
         return ROUTE[m]
-    if m <= 8:
-        return 0
-    if m <= 16:
-        return 1
     if m <= 32:
-        return 2
-    if m <= CFG_MAX_M[3]:
-        return 3
-    return 2 if m <= CFG_MAX_M[2] else "base"
+        return 10
+    if m <= CFG_MAX_M[13]:
+        return 13
+    return 12 if m <= CFG_MAX_M[12] else "base"
 
 
 def kernel_fn(data, state):
