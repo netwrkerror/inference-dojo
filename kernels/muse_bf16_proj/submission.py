@@ -1,8 +1,7 @@
 # okc: problem=muse_bf16_proj
-"""Dense projections. Router at m<=16: one fused hi/lo split-K kernel (CUDA via load_inline).
-Pooler at m<=32: a Triton streaming GEMM (swap-AB, no split-K)."""
+"""Dense projections. Router at m<=32: one skinny split-K kernel on hi/lo weights with a cluster (DSMEM) reduce
+(CUDA via load_inline). Pooler at m<=16: a Triton streaming GEMM (swap-AB, no split-K); above, cuBLAS on [K, N]."""
 
-import importlib
 import json
 import os
 import tempfile
@@ -35,100 +34,81 @@ class Inputs(TypedDict):
     config: Config
 
 
-ROUTER_N, ROUTER_K = 256, 8192
-# Fused router tiling. Each warp owns 8 output columns (one n8 MMA tile), so N_TILE / 8 warps per CTA.
-# 4 N-tiles x 32 K-splits = 128 CTAs, one wave on 132 SMs; each CTA streams 64 KB of hi/lo.
-ROUTER_N_TILE = 64
-ROUTER_SPLIT_K = 32
-# The kernel holds two m16 MMA tiles of x (m<=32), but routing uses it only up to 16:
-# at m=32 its last-CTA reduce loses to the [hi|lo] cuBLAS GEMM (check 0087a0f41cba4cb5).
-ROUTER_FUSED_MAX_M = 32
-ROUTER_KERNEL_ROUTE_MAX_M = 16
-# Timing build: per-CTA stamps at start, loads issued, x staged, loads landed, math done,
-# partial + fence + atomic done, reduce done (last CTA per N-tile only).
-ROUTER_STAMPS = 7
-# Compile and run the timing build in prepare() (diagnostics only; nothing it computes is kept).
-# Also makes the build verbose, so ptxas -v register/spill counts reach the run log.
-ROUTER_PROFILE = False
-SM_CLOCK_MHZ = 1980  # judge H200, stable before and after runs (probe 7f19c7c2fdbb4d25)
 
-ROUTER_CUDA = r"""
+# Skinny split-K GEMM for streaming small weights at small m: out[m, N] = x[m, K] @ W^T, one launch.
+# W is one BF16 plane, or the router's BF16 hi/lo pair (FP32 accumulation). Weights are packed in prepare()
+# in mma.sync fragment order, one contiguous block per (N-tile, K-split) CTA, and all of a CTA's weight loads
+# go out before any math. Split-K partials are reduced inside an 8-CTA thread-block cluster through
+# distributed shared memory, then (if there are several clusters per N-tile) by the last-arriving CTA of
+# each output slice, in a fixed order, so results are deterministic.
+SKINNY_CONFIGS = {
+    # name: N, K, N_TILE, SPLIT_K, CLUSTER, MAX_M, PLANES, OUT_BF16
+    # 4 N-tiles x 32 K-splits = 128 CTAs, 16 clusters; each CTA streams 64 KB of hi/lo.
+    "router": dict(n=256, k=8192, n_tile=64, split_k=32, cluster=8, max_m=32, planes=2, out_bf16=False),
+    # Unpooler's first 1024 rows (m<=8): 16 N-tiles x 8 K-splits = 128 CTAs; one cluster per N-tile.
+    "unpool_slice": dict(n=1024, k=4096, n_tile=64, split_k=8, cluster=8, max_m=16, planes=1, out_bf16=True),
+}
+# Router at m <= ROUTER_SKINNY_MAX_M uses the skinny kernel; above it the [hi|lo] cuBLAS GEMM.
+ROUTER_SKINNY_MAX_M = 32
+# Unpooler slice (m <= 8) on the skinny kernel: validated in prepare(), not routed yet.
+UNPOOL_SKINNY_ROUTE = False
+
+SKINNY_CUDA = r"""
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cooperative_groups.h>
 #include <cstdint>
 
-__device__ __forceinline__ void mma_bf16_16816(float& c0, float& c1, float& c2, float& c3,
-                                               uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+namespace cg = cooperative_groups;
+
+__device__ __forceinline__ void mma_bf16_16816(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                uint32_t b0, uint32_t b1) {
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-__device__ __forceinline__ unsigned long long global_ns() {
-  unsigned long long t;
-  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-  return t;
-}
-
-// out[m, kN] fp32 = x[m, kK] bf16 @ (hi + lo)^T, m <= kMaxM.
-// w: packed by prepare() as [n_tile][split][warp][k16 step][lane] uint4 = {hi b0, hi b1, lo b0, lo b1}.
-// partials: fp32 [kSplitK, kMaxM, kN]; counters: int32 [kN / kNTile], zero between launches.
-// timing (kTiming only): per CTA, kStamps %globaltimer values then kStamps clock64 values.
-template <int kN, int kK, int kNTile, int kSplitK, int kMaxM, int kStamps, bool kTiming>
+// w: [n_tile][split][warp][load][lane] uint4. Planes=2: one k16 step per uint4 = {hi b0, hi b1, lo b0, lo b1}.
+// Planes=1: two k16 steps per uint4 = {b0(s), b1(s), b0(s+1), b1(s+1)}.
+// partials: fp32 [n_tiles][kSplitK / kCluster][kMaxM][kNTile]; counters: int32 [n_tiles][kCluster], zero
+// between launches. Grid (kSplitK, n_tiles), clusters of kCluster CTAs along the split axis.
+template <int kN, int kK, int kNTile, int kSplitK, int kCluster, int kMaxM, int kPlanes, bool kOutBF16>
 __global__ void __launch_bounds__(kNTile / 8 * 32)
-router_fused_kernel(const uint32_t* __restrict__ x, const uint4* __restrict__ w, float* __restrict__ out,
-                    float* __restrict__ partials, int* __restrict__ counters, int m,
-                    unsigned long long* __restrict__ timing) {
+skinny_kernel(const uint32_t* __restrict__ x, const uint4* __restrict__ w, void* __restrict__ out,
+              float* __restrict__ partials, int* __restrict__ counters, int m) {
   constexpr int kWarps = kNTile / 8;
   constexpr int kThreads = kWarps * 32;
   constexpr int kChunk = kK / kSplitK;      // K elements per CTA
   constexpr int kSteps = kChunk / 16;       // k16 MMA steps per CTA
+  constexpr int kLoads = kSteps * kPlanes / 2;
   constexpr int kXRow = kChunk / 2;         // u32 (bf16 pairs) per x row in the chunk
   constexpr int kXStride = kXRow + 4;       // +4 u32 puts the 8 fragment rows on distinct banks
   constexpr int kMTiles = kMaxM / 16;
-  static_assert(kMaxM % 16 == 0, "whole m16 MMA tiles");
-  static_assert(kK % (kSplitK * 16) == 0 && kN % kNTile == 0 && kNTile % 8 == 0);
+  constexpr int kClusters = kSplitK / kCluster;
+  static_assert(kMaxM % 16 == 0 && kNTile % 8 == 0 && kN % kNTile == 0);
+  static_assert(kK % (kSplitK * 16) == 0 && (kSteps * kPlanes) % 2 == 0 && kSplitK % kCluster == 0);
 
-  unsigned long long gt[kStamps] = {}, ck[kStamps] = {};
-  auto stamp = [&](int i) {
-    if constexpr (kTiming) {
-      if (threadIdx.x == 0) {
-        gt[i] = global_ns();
-        ck[i] = clock64();
-      }
-    }
-  };
-  auto write_stamps = [&]() {
-    if constexpr (kTiming) {
-      if (threadIdx.x == 0) {
-        unsigned long long* dst = timing + (static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x) * 2 * kStamps;
-        for (int i = 0; i < kStamps; ++i) {
-          dst[i] = gt[i];
-          dst[kStamps + i] = ck[i];
-        }
-      }
-    }
-  };
-
+  cg::cluster_group cluster = cg::this_cluster();
   const int split = blockIdx.x;
   const int n_tile = blockIdx.y;
+  const int rank = static_cast<int>(cluster.block_rank());
+  const int cl = split / kCluster;
   const int warp = threadIdx.x / 32;
   const int lane = threadIdx.x % 32;
   const int g = lane >> 2;
   const int t = lane & 3;
   const int m_tiles = (m + 15) / 16;
 
-  stamp(0);
-  // All weight loads go out before any math: 16 B per k16 step, kSteps in flight per thread.
-  const uint4* w_warp = w + ((static_cast<size_t>(n_tile) * kSplitK + split) * kWarps + warp) * kSteps * 32;
-  uint4 wv[kSteps];
+  // All weight loads go out before any math.
+  const uint4* w_warp = w + ((static_cast<size_t>(n_tile) * kSplitK + split) * kWarps + warp) * kLoads * 32;
+  uint4 wv[kLoads];
 #pragma unroll
-  for (int s = 0; s < kSteps; ++s) wv[s] = __ldg(w_warp + s * 32 + lane);
-  stamp(1);
+  for (int i = 0; i < kLoads; ++i) wv[i] = __ldg(w_warp + i * 32 + lane);
 
   __shared__ uint32_t xs[kMaxM * kXStride];
+  __shared__ float pbuf[kMaxM * kNTile];  // this CTA's partial; its cluster peers read it through DSMEM
   __shared__ int is_last;
   const size_t x_col0 = static_cast<size_t>(split) * kXRow;
   for (int i = threadIdx.x; i < m_tiles * 16 * kXRow; i += kThreads) {
@@ -137,240 +117,232 @@ router_fused_kernel(const uint32_t* __restrict__ x, const uint4* __restrict__ w,
     xs[r * kXStride + c] = r < m ? x[static_cast<size_t>(r) * (kK / 2) + x_col0 + c] : 0u;
   }
   __syncthreads();
-  stamp(2);
-  if constexpr (kTiming) {
-    // Wait for every weight register so "loads landed" is a real boundary (timing build only).
-#pragma unroll
-    for (int s = 0; s < kSteps; ++s) asm volatile("" ::"r"(wv[s].x), "r"(wv[s].y), "r"(wv[s].z), "r"(wv[s].w));
-    __syncthreads();
-  }
-  stamp(3);
 
-  // The m16 tiles share each weight fragment: B is loaded once for every tile.
+  // The m16 tiles share each weight fragment; hi and lo accumulate into one FP32 accumulator.
   float acc[kMTiles][4] = {};
 #pragma unroll
   for (int s = 0; s < kSteps; ++s) {
+    uint32_t b0, b1;
+    if constexpr (kPlanes == 2) {
+      b0 = wv[s].x;
+      b1 = wv[s].y;
+    } else {
+      b0 = (s & 1) ? wv[s / 2].z : wv[s / 2].x;
+      b1 = (s & 1) ? wv[s / 2].w : wv[s / 2].y;
+    }
 #pragma unroll
     for (int mt = 0; mt < kMTiles; ++mt) {
       if (mt < m_tiles) {
         const uint32_t* r0 = xs + (mt * 16 + g) * kXStride + s * 8;
         const uint32_t* r1 = r0 + 8 * kXStride;
         const uint32_t a0 = r0[t], a1 = r1[t], a2 = r0[t + 4], a3 = r1[t + 4];
-        mma_bf16_16816(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3], a0, a1, a2, a3, wv[s].x, wv[s].y);  // hi
-        mma_bf16_16816(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3], a0, a1, a2, a3, wv[s].z, wv[s].w);  // lo
+        mma_bf16_16816(acc[mt], a0, a1, a2, a3, b0, b1);
+        if constexpr (kPlanes == 2) mma_bf16_16816(acc[mt], a0, a1, a2, a3, wv[s].z, wv[s].w);
       }
     }
   }
-  stamp(4);
 
-  const int n = n_tile * kNTile + warp * 8 + 2 * t;
-  float* part = partials + static_cast<size_t>(split) * kMaxM * kN;
+  const int col = warp * 8 + 2 * t;
 #pragma unroll
   for (int mt = 0; mt < kMTiles; ++mt) {
     const int r = mt * 16 + g;
-    if (r < m) *reinterpret_cast<float2*>(part + r * kN + n) = make_float2(acc[mt][0], acc[mt][1]);
-    if (r + 8 < m) *reinterpret_cast<float2*>(part + (r + 8) * kN + n) = make_float2(acc[mt][2], acc[mt][3]);
+    if (r < m) *reinterpret_cast<float2*>(pbuf + r * kNTile + col) = make_float2(acc[mt][0], acc[mt][1]);
+    if (r + 8 < m) *reinterpret_cast<float2*>(pbuf + (r + 8) * kNTile + col) = make_float2(acc[mt][2], acc[mt][3]);
   }
+  // Every CTA's partial is complete and visible to its cluster before anyone reads it.
+  cluster.sync();
 
-  // Partials must be visible device-wide before this CTA is counted.
-  __threadfence();
-  __syncthreads();
-  if (threadIdx.x == 0) is_last = atomicAdd(counters + n_tile, 1) == kSplitK - 1;
-  __syncthreads();
-  stamp(5);
-  if (!is_last) {
-    write_stamps();
-    return;
-  }
-  __threadfence();
-
-  // Each output's kSplitK partial loads are all in flight at once (one L2 round trip), then summed in
-  // a fixed order so the result is deterministic. __ldcg reads L2, never a stale L1 line.
-  for (int i = threadIdx.x; i < m * kNTile; i += kThreads) {
-    const int r = i / kNTile;
-    const int col = n_tile * kNTile + (i - r * kNTile);
-    float v[kSplitK];
+  // Each rank reduces one slice of the m x kNTile outputs over the kCluster partials, in rank order.
+  const int total = m * kNTile;
+  const int per_rank = (total + kCluster - 1) / kCluster;
+  const int beg = rank * per_rank;
+  const int end = min(total, beg + per_rank);
+  float* gpart = partials + (static_cast<size_t>(n_tile) * kClusters + cl) * kMaxM * kNTile;
+  for (int i = beg + threadIdx.x; i < end; i += kThreads) {
+    float v[kCluster];
 #pragma unroll
-    for (int sp = 0; sp < kSplitK; ++sp) v[sp] = __ldcg(partials + (static_cast<size_t>(sp) * kMaxM + r) * kN + col);
+    for (int p = 0; p < kCluster; ++p) v[p] = cluster.map_shared_rank(pbuf, p)[i];
     float sum = 0.f;
 #pragma unroll
-    for (int sp = 0; sp < kSplitK; ++sp) sum += v[sp];
-    out[static_cast<size_t>(r) * kN + col] = sum;
+    for (int p = 0; p < kCluster; ++p) sum += v[p];
+    if constexpr (kClusters == 1) {
+      const size_t o = static_cast<size_t>(i / kNTile) * kN + n_tile * kNTile + i % kNTile;
+      if constexpr (kOutBF16) reinterpret_cast<__nv_bfloat16*>(out)[o] = __float2bfloat16_rn(sum);
+      else reinterpret_cast<float*>(out)[o] = sum;
+    } else {
+      gpart[i] = sum;
+    }
   }
-  // Reset only after this tile's output is written, so the next launch starts from zero.
-  __syncthreads();
-  if (threadIdx.x == 0) counters[n_tile] = 0;
-  stamp(6);
-  write_stamps();
+  // Peers' shared memory must stay alive until every rank has finished reading it.
+  cluster.sync();
+  if constexpr (kClusters > 1) {
+    // This slice's cluster partial must be visible device-wide before it is counted.
+    __threadfence();
+    __syncthreads();
+    int* counter = counters + n_tile * kCluster + rank;
+    if (threadIdx.x == 0) is_last = atomicAdd(counter, 1) == kClusters - 1;
+    __syncthreads();
+    if (!is_last) return;
+    __threadfence();
+    // Fixed summation order keeps the result deterministic; __ldcg reads L2, never a stale L1 line.
+    for (int i = beg + threadIdx.x; i < end; i += kThreads) {
+      float v[kClusters];
+#pragma unroll
+      for (int c = 0; c < kClusters; ++c)
+        v[c] = __ldcg(partials + (static_cast<size_t>(n_tile) * kClusters + c) * kMaxM * kNTile + i);
+      float sum = 0.f;
+#pragma unroll
+      for (int c = 0; c < kClusters; ++c) sum += v[c];
+      const size_t o = static_cast<size_t>(i / kNTile) * kN + n_tile * kNTile + i % kNTile;
+      if constexpr (kOutBF16) reinterpret_cast<__nv_bfloat16*>(out)[o] = __float2bfloat16_rn(sum);
+      else reinterpret_cast<float*>(out)[o] = sum;
+    }
+    // Reset only after this slice's output is written, so the next launch starts from zero.
+    __syncthreads();
+    if (threadIdx.x == 0) *counter = 0;
+  }
 }
 
-void launch_router_fused(const void* x, const void* w, float* out, float* partials, int* counters, int m,
-                         unsigned long long* timing, cudaStream_t stream) {
-  const dim3 grid(ROUTER_SPLIT_K, ROUTER_N / ROUTER_N_TILE);
-  constexpr int threads = ROUTER_N_TILE / 8 * 32;
-  const auto* xp = static_cast<const uint32_t*>(x);
-  const auto* wp = static_cast<const uint4*>(w);
-#if ROUTER_PROFILE
-  if (timing != nullptr) {
-    router_fused_kernel<ROUTER_N, ROUTER_K, ROUTER_N_TILE, ROUTER_SPLIT_K, ROUTER_MAX_M, ROUTER_STAMPS, true>
-        <<<grid, threads, 0, stream>>>(xp, wp, out, partials, counters, m, timing);
-    return;
-  }
-#endif
-  router_fused_kernel<ROUTER_N, ROUTER_K, ROUTER_N_TILE, ROUTER_SPLIT_K, ROUTER_MAX_M, ROUTER_STAMPS, false>
-      <<<grid, threads, 0, stream>>>(xp, wp, out, partials, counters, m, nullptr);
+template <int kN, int kK, int kNTile, int kSplitK, int kCluster, int kMaxM, int kPlanes, bool kOutBF16>
+static void launch_skinny(const void* x, const void* w, void* out, float* partials, int* counters, int m,
+                          cudaStream_t stream) {
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(kSplitK, kN / kNTile, 1);
+  cfg.blockDim = dim3(kNTile / 8 * 32, 1, 1);
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeClusterDimension;
+  attr[0].val.clusterDim.x = kCluster;
+  attr[0].val.clusterDim.y = 1;
+  attr[0].val.clusterDim.z = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  cudaLaunchKernelEx(&cfg, skinny_kernel<kN, kK, kNTile, kSplitK, kCluster, kMaxM, kPlanes, kOutBF16>,
+                     static_cast<const uint32_t*>(x), static_cast<const uint4*>(w), out, partials, counters, m);
+}
+
+void launch_skinny_router(const void* x, const void* w, void* out, float* partials, int* counters, int m,
+                          cudaStream_t stream) {
+  launch_skinny<ROUTER_N, ROUTER_K, ROUTER_N_TILE, ROUTER_SPLIT_K, ROUTER_CLUSTER, ROUTER_MAX_M, 2, false>(
+      x, w, out, partials, counters, m, stream);
+}
+
+void launch_skinny_unpool_slice(const void* x, const void* w, void* out, float* partials, int* counters, int m,
+                                cudaStream_t stream) {
+  launch_skinny<UNPOOL_SLICE_N, UNPOOL_SLICE_K, UNPOOL_SLICE_N_TILE, UNPOOL_SLICE_SPLIT_K, UNPOOL_SLICE_CLUSTER,
+                UNPOOL_SLICE_MAX_M, 1, true>(x, w, out, partials, counters, m, stream);
 }
 """
 
-ROUTER_CPP = r"""
+SKINNY_CPP = r"""
 #include <ATen/cuda/CUDAContext.h>
 
-void launch_router_fused(const void* x, const void* w, float* out, float* partials, int* counters, int m,
-                         unsigned long long* timing, cudaStream_t stream);
+void launch_skinny_router(const void* x, const void* w, void* out, float* partials, int* counters, int m,
+                          cudaStream_t stream);
+void launch_skinny_unpool_slice(const void* x, const void* w, void* out, float* partials, int* counters, int m,
+                                cudaStream_t stream);
 
-static torch::Tensor run_router_fused(torch::Tensor x, torch::Tensor w, torch::Tensor partials,
-                                      torch::Tensor counters, unsigned long long* timing) {
+static void check_x(const torch::Tensor& x, int64_t max_m, int64_t k) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.is_contiguous() && x.dim() == 2);
-  TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= ROUTER_MAX_M && x.size(1) == ROUTER_K);
+  TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= max_m && x.size(1) == k);
+}
+
+torch::Tensor skinny_router(torch::Tensor x, torch::Tensor w, torch::Tensor partials, torch::Tensor counters) {
+  check_x(x, ROUTER_MAX_M, ROUTER_K);
   auto out = torch::empty({x.size(0), ROUTER_N}, x.options().dtype(torch::kFloat32));
-  launch_router_fused(x.data_ptr(), w.data_ptr(), out.data_ptr<float>(), partials.data_ptr<float>(),
-                      counters.data_ptr<int>(), static_cast<int>(x.size(0)), timing,
-                      at::cuda::getCurrentCUDAStream());
+  launch_skinny_router(x.data_ptr(), w.data_ptr(), out.data_ptr(), partials.data_ptr<float>(),
+                       counters.data_ptr<int>(), static_cast<int>(x.size(0)), at::cuda::getCurrentCUDAStream());
   return out;
 }
 
-torch::Tensor router_fused(torch::Tensor x, torch::Tensor w, torch::Tensor partials, torch::Tensor counters) {
-  return run_router_fused(x, w, partials, counters, nullptr);
+torch::Tensor skinny_unpool_slice(torch::Tensor x, torch::Tensor w, torch::Tensor partials, torch::Tensor counters) {
+  check_x(x, UNPOOL_SLICE_MAX_M, UNPOOL_SLICE_K);
+  auto out = torch::empty({x.size(0), UNPOOL_SLICE_N}, x.options());
+  launch_skinny_unpool_slice(x.data_ptr(), w.data_ptr(), out.data_ptr(), partials.data_ptr<float>(),
+                             counters.data_ptr<int>(), static_cast<int>(x.size(0)), at::cuda::getCurrentCUDAStream());
+  return out;
 }
-
-#if ROUTER_PROFILE
-torch::Tensor router_fused_timed(torch::Tensor x, torch::Tensor w, torch::Tensor partials, torch::Tensor counters,
-                                 torch::Tensor timing) {
-  const int64_t ctas = static_cast<int64_t>(ROUTER_SPLIT_K) * (ROUTER_N / ROUTER_N_TILE);
-  TORCH_CHECK(timing.scalar_type() == torch::kInt64 && timing.is_cuda() && timing.numel() >= ctas * 2 * ROUTER_STAMPS);
-  return run_router_fused(x, w, partials, counters, reinterpret_cast<unsigned long long*>(timing.data_ptr<int64_t>()));
-}
-#endif
 """
 
 
-def _build_router_module():
-    defines = [f"-DROUTER_N={ROUTER_N}", f"-DROUTER_K={ROUTER_K}", f"-DROUTER_N_TILE={ROUTER_N_TILE}",
-               f"-DROUTER_SPLIT_K={ROUTER_SPLIT_K}", f"-DROUTER_MAX_M={ROUTER_FUSED_MAX_M}",
-               f"-DROUTER_STAMPS={ROUTER_STAMPS}", f"-DROUTER_PROFILE={int(ROUTER_PROFILE)}"]
-    name = f"muse_router_fused_n{ROUTER_N_TILE}_s{ROUTER_SPLIT_K}_m{ROUTER_FUSED_MAX_M}_p{int(ROUTER_PROFILE)}"
-    functions = ["router_fused", "router_fused_timed"] if ROUTER_PROFILE else ["router_fused"]
+def _skinny_defines() -> list:
+    defines = []
+    for name, prefix in (("router", "ROUTER"), ("unpool_slice", "UNPOOL_SLICE")):
+        c = SKINNY_CONFIGS[name]
+        defines += [f"-D{prefix}_N={c['n']}", f"-D{prefix}_K={c['k']}", f"-D{prefix}_N_TILE={c['n_tile']}",
+                    f"-D{prefix}_SPLIT_K={c['split_k']}", f"-D{prefix}_CLUSTER={c['cluster']}",
+                    f"-D{prefix}_MAX_M={c['max_m']}"]
+    return defines
+
+
+def _build_skinny_module():
+    defines = _skinny_defines()
+    tag = "_".join(f"{c['n_tile']}x{c['split_k']}c{c['cluster']}m{c['max_m']}" for c in SKINNY_CONFIGS.values())
     t0 = time.perf_counter()
-    # -Xptxas -v reports registers and spills per kernel; load_inline only shows it when verbose.
     mod = cpp_extension.load_inline(
-        name=name, cpp_sources=ROUTER_CPP, cuda_sources=ROUTER_CUDA, functions=functions,
-        extra_cflags=["-O3", *defines],
+        name=f"muse_skinny_{tag}", cpp_sources=SKINNY_CPP, cuda_sources=SKINNY_CUDA,
+        functions=["skinny_router", "skinny_unpool_slice"], extra_cflags=["-O3", *defines],
         extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "-Xptxas", "-v", *defines],
-        verbose=ROUTER_PROFILE)
-    build_s = time.perf_counter() - t0
-    cu_path = os.path.join(cpp_extension.get_default_build_root(), name, "cuda.cu")
-    cu_head = open(cu_path).read().splitlines()[:4] if os.path.exists(cu_path) else None
-    print(f"[router] load_inline build {build_s:.1f} s; generated cuda.cu starts with {cu_head}", flush=True)
+        verbose=False)
+    print(f"[skinny] load_inline build {time.perf_counter() - t0:.1f} s", flush=True)
     return mod
 
 
-def _pack_router(router: torch.Tensor) -> torch.Tensor:
-    """[N, K] fp32 -> int32 laid out as the kernel's [n_tile][split][warp][step][lane] uint4 fragments."""
-    hi = router.to(torch.bfloat16)
-    lo = (router - hi.float()).to(torch.bfloat16)
-    n_tiles, warps = ROUTER_N // ROUTER_N_TILE, ROUTER_N_TILE // 8
-    steps = ROUTER_K // (ROUTER_SPLIT_K * 16)
-    # bf16 pairs along K: n = (n_tile, warp, g), kpair = (split, step, b0/b1, t). Fragment row g, column t.
-    pairs = torch.stack([hi, lo]).contiguous().view(torch.int32)
-    pairs = pairs.view(2, n_tiles, warps, 8, ROUTER_SPLIT_K, steps, 2, 4)
-    return pairs.permute(1, 4, 2, 5, 3, 7, 0, 6).contiguous().view(-1)
+def _pack_skinny(planes: list, cfg: dict) -> torch.Tensor:
+    """BF16 planes [N, K] -> int32 laid out as the kernel's [n_tile][split][warp][load][lane] uint4 fragments.
+    A fragment's row g is an output column n, its column t a pair of k: kpair = (split, step, b0/b1, t)."""
+    n, k, n_tile, split_k = cfg["n"], cfg["k"], cfg["n_tile"], cfg["split_k"]
+    n_tiles, warps, steps = n // n_tile, n_tile // 8, k // (split_k * 16)
+    pairs = torch.stack(planes).contiguous().view(torch.int32)  # [P, N, K/2]
+    if len(planes) == 2:  # uint4 = (plane, b0/b1) of one step
+        pairs = pairs.view(2, n_tiles, warps, 8, split_k, steps, 2, 4)
+        return pairs.permute(1, 4, 2, 5, 3, 7, 0, 6).contiguous().view(-1)
+    # One plane: uint4 = (step parity, b0/b1) of two consecutive steps.
+    pairs = pairs.view(n_tiles, warps, 8, split_k, steps // 2, 2, 2, 4)
+    return pairs.permute(0, 3, 1, 4, 2, 7, 5, 6).contiguous().view(-1)
 
 
-def _router_fused(x: torch.Tensor, state: dict) -> torch.Tensor:
-    return state["router_mod"].router_fused(x, state["router_packed"], state["router_partials"],
-                                            state["router_counters"])
+def _skinny_workspace(cfg: dict) -> tuple:
+    n_tiles = cfg["n"] // cfg["n_tile"]
+    partials = torch.empty(n_tiles * (cfg["split_k"] // cfg["cluster"]) * cfg["max_m"] * cfg["n_tile"], device="cuda")
+    counters = torch.zeros(n_tiles * cfg["cluster"], dtype=torch.int32, device="cuda")
+    return partials, counters
 
 
-def _validate_router_graph(state: dict, router: torch.Tensor) -> None:
-    """Replay the fused kernel as a CUDA graph on fresh inputs, through the same workspace kernel_fn uses."""
+def _router_skinny(x: torch.Tensor, state: dict) -> torch.Tensor:
+    return state["skinny_mod"].skinny_router(x, state["router_packed"], *state["router_ws"])
+
+
+def _unpool_slice_skinny(x: torch.Tensor, state: dict) -> torch.Tensor:
+    return state["skinny_mod"].skinny_unpool_slice(x, state["unpool_slice_packed"], *state["unpool_slice_ws"])
+
+
+def _validate_graph(fn, w_ref: torch.Tensor, ms: tuple, k: int, tol: float, probe_tol: float, what: str) -> None:
+    """Replay fn as a CUDA graph on fresh inputs (5x per m, each with a probe row), against an FP64 reference."""
     gen = torch.Generator(device="cuda").manual_seed(4242)
-    w = router.double()
-    for m in (1, 8, 16, 17, ROUTER_FUSED_MAX_M):
-        x = torch.randn(m, ROUTER_K, generator=gen, device="cuda").to(torch.bfloat16)
-        _router_fused(x, state)
+    w = w_ref.double()
+    for m in ms:
+        x = torch.randn(m, k, generator=gen, device="cuda").to(torch.bfloat16)
+        fn(x)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            out = _router_fused(x, state)
-        errs = []
+            out = fn(x)
+        worst = (0.0, 0.0)
         for rep in range(5):
-            fresh = torch.randn(m, ROUTER_K, generator=gen, device="cuda")
+            fresh = torch.randn(m, k, generator=gen, device="cuda")
             fresh[0].zero_()
-            fresh[0, (rep * 1237) % ROUTER_K] = 2.0 ** (3 + rep)  # probe row: output is a weight column
+            fresh[0, (rep * 1237) % k] = 2.0 ** (3 + rep)  # probe row: output is a weight column
             x.copy_(fresh.to(torch.bfloat16))
             graph.replay()
             ref = x.double() @ w.T
             err = float((out.double() - ref).norm() / ref.norm())
             probe = float((out[0].double() - ref[0]).norm() / ref[0].norm())
-            errs.append((err, probe))
-            if not err < 5e-5 or not probe < 1e-4:
-                raise RuntimeError(f"router fused graph replay m={m} rep={rep}: rel err {err:.2e}, probe {probe:.2e}")
-        print(f"[router] graph replays m={m}: (rel err, probe err) {[(f'{e:.1e}', f'{p:.1e}') for e, p in errs]}",
-              flush=True)
-
-
-def _report_router_phases(state: dict) -> None:
-    """Timing build only: per-phase stamps at m = 1/8/16/32 with a cold L2. Prints; nothing is kept."""
-    ctas = ROUTER_SPLIT_K * (ROUTER_N // ROUTER_N_TILE)
-    timing = torch.zeros(ctas * 2 * ROUTER_STAMPS, dtype=torch.int64, device="cuda")
-    flush = torch.empty(256 * 2**20, dtype=torch.uint8, device="cuda")  # > the 60 MB L2
-    gen = torch.Generator(device="cuda").manual_seed(7)
-    names = ("loads issued", "x staged", "loads landed", "math done", "partial+fence+atomic", "reduce done")
-    min_tick = None
-    for m in (1, 8, 16, 32):
-        x = torch.randn(m, ROUTER_K, generator=gen, device="cuda").to(torch.bfloat16)
-        ends, per_cta, skews = [], [], []
-        for run in range(6):
-            flush.zero_()
-            timing.zero_()
-            state["router_mod"].router_fused_timed(x, state["router_packed"], state["router_partials"],
-                                                   state["router_counters"], timing)
-            torch.cuda.synchronize()
-            if run == 0:  # warms the instruction cache
-                continue
-            t = timing.view(ctas, 2, ROUTER_STAMPS).cpu().double()
-            gt, ck = t[:, 0], t[:, 1]
-            t0 = gt[:, 0].min()
-            last = gt[:, 6] > 0
-            # Wall-clock end of each phase across the grid (latest CTA), from the earliest CTA start.
-            ends.append([float((gt[:, i] - t0).max()) / 1e3 for i in range(1, 6)]
-                        + [float((gt[last, 6] - t0).max()) / 1e3])
-            # Median per-CTA duration of each phase, from that CTA's own clock64.
-            durs = [float(((ck[:, i] - ck[:, i - 1]) / SM_CLOCK_MHZ).median()) for i in range(1, 6)]
-            durs.append(float(((ck[last, 6] - ck[last, 5]) / SM_CLOCK_MHZ).median()))
-            per_cta.append(durs)
-            skews.append(float((gt[:, 0] - t0).max()) / 1e3)
-            diffs = torch.diff(torch.unique(gt[gt > 0]))
-            tick = float(diffs[diffs > 0].min()) if diffs.numel() else None
-            min_tick = tick if min_tick is None or (tick is not None and tick < min_tick) else min_tick
-        med = lambda rows: [sorted(col)[len(col) // 2] for col in zip(*rows)]  # noqa: E731
-        e, d = med(ends), med(per_cta)
-        print(f"[phases] m={m}: CTA start skew {sorted(skews)[len(skews) // 2]:.2f} us", flush=True)
-        for name, end_us, dur_us in zip(names, e, d):
-            print(f"[phases] m={m}:   {name:22s} grid end {end_us:6.2f} us   per-CTA {dur_us:6.2f} us", flush=True)
-    print(f"[phases] smallest %globaltimer step seen: {min_tick} ns", flush=True)
-    del timing, flush
-
-
-def _report_optional_imports() -> None:
-    found = {}
-    for name in ("cupy", "cuda", "cuda.bindings", "cuda.core", "cuda.core.experimental"):
-        try:
-            mod = importlib.import_module(name)
-            found[name] = getattr(mod, "__version__", "importable")
-        except Exception as e:
-            found[name] = f"no ({type(e).__name__})"
-    print(f"[imports] {found}", flush=True)
+            if not err < tol or not probe < probe_tol:
+                raise RuntimeError(f"{what} graph replay m={m} rep={rep}: rel err {err:.2e}, probe {probe:.2e}")
+            worst = (max(worst[0], err), max(worst[1], probe))
+        print(f"[{what}] m={m}: 5 graph replays, max rel err {worst[0]:.1e}, probe {worst[1]:.1e}", flush=True)
 
 
 POOLER_N, POOLER_K = 4096, 8192
@@ -651,15 +623,20 @@ def prepare(weights: Weights) -> dict:
     router = weights["router"]
     hi = router.to(torch.bfloat16)
     lo = (router - hi.float()).to(torch.bfloat16)
-    # [K, 2N] = [hi | lo] side by side: one BF16 GEMM, FP32 out, then add the halves (m > ROUTER_FUSED_MAX_M).
+    # [K, 2N] = [hi | lo] side by side: one BF16 GEMM, FP32 out, then add the halves (m > ROUTER_SKINNY_MAX_M).
     state["router_hi_lo"] = torch.cat([hi.t(), lo.t()], dim=1).contiguous()
-    state["router_mod"] = _build_router_module()
-    state["router_packed"] = _pack_router(router)
-    state["router_partials"] = torch.empty(ROUTER_SPLIT_K * ROUTER_FUSED_MAX_M * ROUTER_N, device="cuda")
-    state["router_counters"] = torch.zeros(ROUTER_N // ROUTER_N_TILE, dtype=torch.int32, device="cuda")
-    _validate_router_graph(state, router)
-    if ROUTER_PROFILE:
-        _report_router_phases(state)
+    state["skinny_mod"] = _build_skinny_module()
+    state["router_packed"] = _pack_skinny([hi, lo], SKINNY_CONFIGS["router"])
+    state["router_ws"] = _skinny_workspace(SKINNY_CONFIGS["router"])
+    _validate_graph(lambda x: _router_skinny(x, state), router, (1, 8, 16, 17, 32), SKINNY_CONFIGS["router"]["k"],
+                    tol=5e-5, probe_tol=1e-4, what="router skinny")
+    unpool_slice = weights["unpooler"][: SKINNY_CONFIGS["unpool_slice"]["n"]]
+    state["unpool_slice_packed"] = _pack_skinny([unpool_slice], SKINNY_CONFIGS["unpool_slice"])
+    state["unpool_slice_ws"] = _skinny_workspace(SKINNY_CONFIGS["unpool_slice"])
+    _validate_graph(lambda x: _unpool_slice_skinny(x, state), unpool_slice, (1, 5, 8),
+                    SKINNY_CONFIGS["unpool_slice"]["k"], tol=5e-3, probe_tol=1e-3, what="unpool slice skinny")
+    # cuBLAS on a [K, N] copy is 1.0-1.7 us faster than on [N, K] for the pooler at every m (bb5939a16508415b).
+    state["pooler_kn"] = weights["pooler"].t().contiguous()
     t0 = time.perf_counter()
     _validate_pooler(weights["pooler"])
     print(f"[pooler] compile + validate {time.perf_counter() - t0:.1f} s", flush=True)
@@ -680,11 +657,16 @@ def kernel_fn(data: Inputs, state: dict) -> torch.Tensor:
     """Return x @ W[:n].T, where W is weights[config["layer"]]: bfloat16, or float32 for the router."""
     x, layer = data["x"], data["config"]["layer"]
     if layer == "router":
-        if x.shape[0] <= ROUTER_KERNEL_ROUTE_MAX_M:
-            return _router_fused(x, state)
+        if x.shape[0] <= ROUTER_SKINNY_MAX_M:
+            return _router_skinny(x, state)
         n = data["config"]["n"]
         acc = torch.mm(x, state["router_hi_lo"], out_dtype=torch.float32)
         return acc[:, :n] + acc[:, n:]
-    if layer == "pooler" and x.shape[0] <= POOLER_TRITON_MAX_M:
-        return _pooler_triton(x, state["pooler"])
+    if layer == "pooler":
+        if x.shape[0] <= POOLER_TRITON_MAX_M:
+            return _pooler_triton(x, state["pooler"])
+        return x @ state["pooler_kn"]
+    if layer == "unpooler" and UNPOOL_SKINNY_ROUTE and x.shape[0] <= SKINNY_CONFIGS["unpool_slice"]["max_m"] \
+            and data["config"]["n"] == SKINNY_CONFIGS["unpool_slice"]["n"]:
+        return _unpool_slice_skinny(x, state)
     return x @ state[layer][: data["config"]["n"]].T
