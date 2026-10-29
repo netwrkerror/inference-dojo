@@ -199,7 +199,23 @@ DEVI uint32_t pack_h2(float a, float b) {
   return *reinterpret_cast<uint32_t*>(&h);
 }
 DEVI uint8_t to_fp8(float x) { return (uint8_t)__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3); }
-DEVI int swz(int key, int chunk) { return key * ROWB + ((chunk ^ (key & 7)) << 4); }
+// TM (TMA bulk rows): 144 B padded row stride (conflict-free ldmatrix, 16 B aligned); else XOR swizzle on 128 B rows.
+template <bool TM> DEVI int swzt(int key, int chunk) {
+  return TM ? key * 144 + (chunk << 4) : key * ROWB + ((chunk ^ (key & 7)) << 4);
+}
+DEVI void mbar_init(uint32_t a, int n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(a), "r"(n)); }
+DEVI void mbar_expect(uint32_t a, int bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" :: "r"(a), "r"(bytes) : "memory");
+}
+DEVI void mbar_wait(uint32_t a, int parity) {
+  asm volatile("{\n.reg .pred P1;\nLAB_WAIT:\n"
+               "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1;\n"
+               "@P1 bra DONE;\nbra LAB_WAIT;\nDONE:\n}\n" :: "r"(a), "r"(parity) : "memory");
+}
+DEVI void bulk_row(uint32_t dst, const void* src, uint32_t mbar) {
+  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], 128, [%2];\n"
+               :: "r"(dst), "l"(src), "r"(mbar) : "memory");
+}
 
 // rmsnorm (+ interleaved RoPE) of one 64-wide head held as 2 values per lane (pair index = lane).
 DEVI void norm_rope(float& x0, float& x1, int lane, bool rope, float pos, const float* inv_freq) {
@@ -223,7 +239,7 @@ struct WarpState {
 };
 
 // One warp: its m-tile (16 rows of one kv head) against its 16-key sub-blocks of a key tile.
-template <int NSB, int KG>
+template <int NSB, int KG, bool TM>
 DEVI void tile_compute(WarpState& st, uint32_t kbase, uint32_t vbase, int nsub, int nvalid, int pos0,
                        uint32_t (*qa)[4], int h, int kg, int lane,
                        int lo0, int hi0, int lo1, int hi1, float sc) {
@@ -241,7 +257,7 @@ DEVI void tile_compute(WarpState& st, uint32_t kbase, uint32_t vbase, int nsub, 
         const int key0 = sb * 16 + nt * 8;
         const int key = key0 + (lane & 7);
         uint32_t b0, b1, b2, b3;
-        ldsm4(kbase + swz(key, h * 4 + (lane >> 3)), b0, b1, b2, b3);
+        ldsm4(kbase + swzt<TM>(key, h * 4 + (lane >> 3)), b0, b1, b2, b3);
         float acc[4] = {0.f, 0.f, 0.f, 0.f};
         mma_fp8(acc, qa[0], b0, b1);
         mma_fp8(acc, qa[1], b2, b3);
@@ -299,7 +315,7 @@ DEVI void tile_compute(WarpState& st, uint32_t kbase, uint32_t vbase, int nsub, 
 #pragma unroll
     for (int cp = 0; cp < 4; cp += 2) {
       uint32_t r0, r1, r2, r3;
-      ldsm4t(vbase + swz(key, h * 4 + cp + (mi >> 1)), r0, r1, r2, r3);
+      ldsm4t(vbase + swzt<TM>(key, h * 4 + cp + (mi >> 1)), r0, r1, r2, r3);
       // chunk cp: r0 (keys 0-7), r1 (keys 8-15); chunk cp+1: r2, r3. Even/odd dims via byte permutes.
       mma_f16(st.o[cp][0], a0, a1, a2, a3, fp8x2_h2(__byte_perm(r0, 0, 0x0020)), fp8x2_h2(__byte_perm(r1, 0, 0x0020)));
       mma_f16(st.o[cp][1], a0, a1, a2, a3, fp8x2_h2(__byte_perm(r0, 0, 0x0031)), fp8x2_h2(__byte_perm(r1, 0, 0x0031)));
@@ -310,10 +326,12 @@ DEVI void tile_compute(WarpState& st, uint32_t kbase, uint32_t vbase, int nsub, 
 }
 
 // L: query tokens per request; RG: row groups (CTAs splitting the L tokens); NS: pipeline stages.
-template <int L, int RG, int NS, int MINB>
+template <int L, int RG, int NS, int MINB, bool TM>
 __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_cluster_kernel(AttnParams p) {
   constexpr int LT = L / RG;              // tokens handled by this CTA
   constexpr int NST = NS;
+  constexpr int RS = TM ? 144 : ROWB;     // smem bytes per key row
+  constexpr int SB = 2 * TK * RS;         // smem bytes per stage (K then V)
   constexpr int MTH = (8 * LT + 15) / 16;  // m-tiles per kv head
   constexpr int NMT = 2 * MTH;
   constexpr int KG = 8 / NMT;             // key groups (warps sharing an m-tile)
@@ -322,10 +340,11 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
   constexpr int QROWS = MTH * 16;
   extern __shared__ __align__(128) uint8_t smem[];
   uint8_t* stages = smem;
-  uint8_t* q_s = smem + NST * STAGE_BYTES;          // [2][QROWS][64]
+  uint8_t* q_s = smem + NST * SB;          // [2][QROWS][64]
   uint8_t* newk = q_s + 2 * QROWS * HD;             // [16 keys][128] swizzled
-  uint8_t* newv = newk + 16 * ROWB;
-  int* ent = reinterpret_cast<int*>(newv + 16 * ROWB);  // [2*NST][64] page entries
+  uint8_t* newv = newk + 16 * RS;
+  int* ent = reinterpret_cast<int*>(newv + 16 * RS);
+  uint64_t* mbar = reinterpret_cast<uint64_t*>(ent + 2 * NST * TK);  // [NST] (TM only)  // [2*NST][64] page entries
   float* part = reinterpret_cast<float*>(smem);    // aliases the stages after the key loop
 
   cg::cluster_group cluster = cg::this_cluster();
@@ -352,8 +371,24 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
   };
   auto issue = [&](int t) {
     if (t >= ntiles) return;
+    if constexpr (TM) {
+      uint8_t* st = stages + (t % NST) * SB;
+      const uint32_t mb = smem_u32(mbar + (t % NST));
+      if (tid == 0) mbar_expect(mb, TK * 2 * 128);
+      if (tid < TK) {
+        const int base = s0 + t * TK;
+        const int pos = base + tid;
+        const int e = (t % (2 * NST)) * TK;
+        // keys past the split end copy the tile's first key (finite data; masked out in tile_compute)
+        const long long row = pos < s1 ? (long long)ent[e + tid] * p.page + pos % p.page
+                                        : (long long)ent[e] * p.page + base % p.page;
+        bulk_row(smem_u32(st + tid * RS), p.kc + row * rowbytes + pair * ROWB, mb);
+        bulk_row(smem_u32(st + TK * RS + tid * RS), p.vc + row * rowbytes + pair * ROWB, mb);
+      }
+      return;
+    }
     if (p.fl) {
-      uint8_t* st = stages + (t % NST) * STAGE_BYTES;
+      uint8_t* st = stages + (t % NST) * SB;
       const int c = tid & 7;
 #pragma unroll
       for (int i = 0; i < 2; i++) {
@@ -365,11 +400,11 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
         const uint8_t* ks = p.kc + row * rowbytes + pair * ROWB + c * 16;
         const uint8_t* vs = p.vc + row * rowbytes + pair * ROWB + c * 16;
         if (p.pf) {
-          cp_async16pf(smem_u32(st + swz(key, c)), ks, v ? 16 : 0);
-          cp_async16pf(smem_u32(st + TK * ROWB + swz(key, c)), vs, v ? 16 : 0);
+          cp_async16pf(smem_u32(st + swzt<TM>(key, c)), ks, v ? 16 : 0);
+          cp_async16pf(smem_u32(st + TK * RS + swzt<TM>(key, c)), vs, v ? 16 : 0);
         } else {
-          cp_async16(smem_u32(st + swz(key, c)), ks, v ? 16 : 0);
-          cp_async16(smem_u32(st + TK * ROWB + swz(key, c)), vs, v ? 16 : 0);
+          cp_async16(smem_u32(st + swzt<TM>(key, c)), ks, v ? 16 : 0);
+          cp_async16(smem_u32(st + TK * RS + swzt<TM>(key, c)), vs, v ? 16 : 0);
         }
       }
       return;
@@ -380,16 +415,16 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
     if (v) row = (long long)ent[(t % (2 * NST)) * TK + lkey] * p.page + pos % p.page;
     const uint8_t* ks = p.kc + row * rowbytes + pair * ROWB;
     const uint8_t* vs = p.vc + row * rowbytes + pair * ROWB;
-    uint8_t* st = stages + (t % NST) * STAGE_BYTES;
+    uint8_t* st = stages + (t % NST) * SB;
 #pragma unroll
     for (int i = 0; i < 2; i++) {
       const int c = lpart + 4 * i;
       if (p.pf) {
-        cp_async16pf(smem_u32(st + swz(lkey, c)), ks + c * 16, v ? 16 : 0);
-        cp_async16pf(smem_u32(st + TK * ROWB + swz(lkey, c)), vs + c * 16, v ? 16 : 0);
+        cp_async16pf(smem_u32(st + swzt<TM>(lkey, c)), ks + c * 16, v ? 16 : 0);
+        cp_async16pf(smem_u32(st + TK * RS + swzt<TM>(lkey, c)), vs + c * 16, v ? 16 : 0);
       } else {
-        cp_async16(smem_u32(st + swz(lkey, c)), ks + c * 16, v ? 16 : 0);
-        cp_async16(smem_u32(st + TK * ROWB + swz(lkey, c)), vs + c * 16, v ? 16 : 0);
+        cp_async16(smem_u32(st + swzt<TM>(lkey, c)), ks + c * 16, v ? 16 : 0);
+        cp_async16(smem_u32(st + TK * RS + swzt<TM>(lkey, c)), vs + c * 16, v ? 16 : 0);
       }
     }
   };
@@ -400,9 +435,15 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
 
   // ---- queries (and, on the last rank, the new keys/values): rmsnorm (+RoPE), FP8 ----
   const bool do_new = (rank == CL - 1);
+  if constexpr (TM) {
+    if (tid == 0) {
+      for (int i = 0; i < NST; i++) mbar_init(smem_u32(mbar + i), 1);
+      asm volatile("fence.mbarrier_init.release.cluster;\nfence.proxy.async.shared::cta;\n" ::: "memory");
+    }
+  }
   for (int i = tid; i < 2 * QROWS * HD / 16; i += NTH) reinterpret_cast<uint4*>(q_s)[i] = make_uint4(0, 0, 0, 0);
   if (do_new)
-    for (int i = tid; i < 2 * 16 * ROWB / 16; i += NTH) reinterpret_cast<uint4*>(newk)[i] = make_uint4(0, 0, 0, 0);
+    for (int i = tid; i < 2 * 16 * RS / 16; i += NTH) reinterpret_cast<uint4*>(newk)[i] = make_uint4(0, 0, 0, 0);
   __syncthreads();
   {
     const float kinv = 1.f / p.k_scale[0], vinv = 1.f / p.v_scale[0];
@@ -428,7 +469,7 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
         const float sinv = (kind == 1) ? kinv : vinv;
         const uint8_t e0 = to_fp8(x0 * sinv), e1 = to_fp8(x1 * sinv);
         const int byte = hl * HD + 2 * lane;
-        uint8_t* d = (kind == 1 ? newk : newv) + swz(j, byte >> 4) + (byte & 15);
+        uint8_t* d = (kind == 1 ? newk : newv) + swzt<TM>(j, byte >> 4) + (byte & 15);
         d[0] = e0; d[1] = e1;
         if (rg == 0) {
           uint8_t* cache = (kind == 1 ? p.kc : p.vc) + p.cache_loc[t] * rowbytes + (pair * 2 + hl) * HD + 2 * lane;
@@ -484,13 +525,14 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
     issue(t + NST - 1);
     load_ent(t + 2 * NST - 2);
     cp_commit();
-    const uint8_t* stg = stages + (t % NST) * STAGE_BYTES;
+    if constexpr (TM) mbar_wait(smem_u32(mbar + (t % NST)), (t / NST) & 1);
+    const uint8_t* stg = stages + (t % NST) * SB;
     const int tp0 = s0 + t * TK;
-    tile_compute<NSB, KG>(st, smem_u32(stg), smem_u32(stg + TK * ROWB), 4, min(TK, s1 - tp0), tp0,
+    tile_compute<NSB, KG, TM>(st, smem_u32(stg), smem_u32(stg + TK * RS), 4, min(TK, s1 - tp0), tp0,
                           qa, h, kg, lane, lo0, hi0, lo1, hi1, p.sc);
   }
   if (do_new)
-    tile_compute<NSB, KG>(st, smem_u32(newk), smem_u32(newv), 1, L, seq, qa, h, kg, lane, lo0, hi0, lo1, hi1, p.sc);
+    tile_compute<NSB, KG, TM>(st, smem_u32(newk), smem_u32(newv), 1, L, seq, qa, h, kg, lane, lo0, hi0, lo1, hi1, p.sc);
 
   cp_wait<0>();
   __syncthreads();
@@ -561,19 +603,20 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
   cluster.sync();
 }
 
-template <int L, int RG, int NS, int MINB>
+template <int L, int RG, int NS, int MINB, bool TM = false>
 static void launch_v(const AttnParams& p, int B, int hkv, int pad, cudaStream_t stream) {
   constexpr int LT = L / RG;
   constexpr int MTH = (8 * LT + 15) / 16;
-  int smem = NS * STAGE_BYTES + 2 * MTH * 16 * HD + 2 * 16 * ROWB + 2 * NS * TK * 4;
+  constexpr int RS = TM ? 144 : ROWB;
+  int smem = NS * 2 * TK * RS + 2 * MTH * 16 * HD + 2 * 16 * RS + 2 * NS * TK * 4 + (TM ? NS * 8 : 0);
   if (pad && smem < 120 * 1024) smem = 120 * 1024;   // force one CTA per SM
   static int set = 0;
   if (smem > set) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(attn_cluster_kernel<L, RG, NS, MINB>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(attn_cluster_kernel<L, RG, NS, MINB, TM>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     set = smem;
   }
   dim3 grid(CL, (unsigned)(hkv / 2 * RG), (unsigned)B);
-  attn_cluster_kernel<L, RG, NS, MINB><<<grid, NTH, smem, stream>>>(p);
+  attn_cluster_kernel<L, RG, NS, MINB, TM><<<grid, NTH, smem, stream>>>(p);
 }
 
 // variant: 0 = NS6/2 per SM, 1 = NS6 padded to 1 per SM, 2 = NS12 1 per SM, 3 = rows split in 2, 4 = rows split in 4
@@ -604,12 +647,17 @@ void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache
   if (L == 1) {
     if (variant == 1) launch_v<1, 1, 6, 1>(p, B, H, 1, stream);
     else if (variant == 2) launch_v<1, 1, 12, 1>(p, B, H, 0, stream);
+    else if (variant == 5) launch_v<1, 1, 5, 2, true>(p, B, H, 0, stream);
+    else if (variant == 6) launch_v<1, 1, 10, 1, true>(p, B, H, 0, stream);
     else launch_v<1, 1, 6, 2>(p, B, H, 0, stream);
   } else {
     if (variant == 1) launch_v<8, 1, 6, 1>(p, B, H, 1, stream);
     else if (variant == 2) launch_v<8, 1, 12, 1>(p, B, H, 0, stream);
     else if (variant == 3) launch_v<8, 2, 6, 2>(p, B, H, 0, stream);
     else if (variant == 4) launch_v<8, 4, 6, 2>(p, B, H, 0, stream);
+    else if (variant == 5) launch_v<8, 1, 5, 2, true>(p, B, H, 0, stream);
+    else if (variant == 6) launch_v<8, 1, 10, 1, true>(p, B, H, 0, stream);
+    else if (variant == 7) launch_v<8, 4, 5, 2, true>(p, B, H, 0, stream);
     else launch_v<8, 1, 6, 2>(p, B, H, 0, stream);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -705,7 +753,7 @@ def _build():
         from torch.utils.cpp_extension import load_inline
         t0 = time.perf_counter()
         _MOD = load_inline(
-            name="attn_decode_v3", cpp_sources=CPP_SRC, cuda_sources=CUDA_SRC,
+            name="attn_decode_v4", cpp_sources=CPP_SRC, cuda_sources=CUDA_SRC,
             functions=["attn_cluster", "fa3_pre", "fa3_post"],
             extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "-std=c++20",
                                "--expt-relaxed-constexpr"],
@@ -773,8 +821,7 @@ def _fa3pre(data):
     return out
 
 
-CL_VARIANTS = {"cluster": 0, "clpad": 1, "clrg2": 3, "clrg4": 4,
-               "clfl": 8, "clpf": 16, "clflpf": 24, "clrg4flpf": 28}
+CL_VARIANTS = {"cluster": 0, "clpad": 1, "clrg2": 3, "clrg4": 4, "tma5": 5, "tma10": 6, "tmarg4": 7}
 ROUTES = {"base": _baseline, "fa3pre": _fa3pre}
 for _n, _v in CL_VARIANTS.items():
     ROUTES[_n] = (lambda v: (lambda data: _cluster(data, v)))(_v)
@@ -1035,7 +1082,7 @@ def _autotune():
     for B, L, layer in SCORED:
         cls = layer[0]
         cands = ["base"] + [r for r in CUSTOM if _OK[(r, cls)]
-                            and not (L == 1 and r.startswith("clrg"))
+                            and not (L == 1 and r in ("clrg2", "clrg4", "tmarg4"))
                             and not (cls == "f" and B == 1 and r in CL_VARIANTS)]
         res = {}
         try:
