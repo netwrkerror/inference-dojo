@@ -17,6 +17,9 @@ __pycache__/
 
 # docs
 NOTES.md
+# moe run notes/status (local only)
+NOTES_moe.md
+STATUS_moe.md
 # per-run agent notes (attn worktree)
 NOTES_attn.md
 STATUS_attn.md
