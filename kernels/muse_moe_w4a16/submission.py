@@ -1059,13 +1059,24 @@ def _sweep(weights, state):
         if bs <= 32:
             res["c10"] = _time_graph(lambda d: _custom_fn(d, state, 10), data, flush)
         if bs in (1, 32, 128, 256):
-            for c in list(WG_CFGS) + list(WG_DBG):
+            for c in list(WG_CFGS) + [56]:
                 if (c in WG_DBG or c in state["good"]) and bs <= CFG_MAX_M.get(c, 0):
                     res[f"g{c}"] = _time_graph(lambda d, c=c: _custom_fn(d, state, c, stop=1), data, flush)
         g1 = [k for k in res if k.startswith("g") and int(k[1:]) in WG_CFGS]
         for k in sorted(g1, key=lambda k: res[k])[:2]:
             c = int(k[1:])
             res[f"c{c}"] = _time_graph(lambda d: _custom_fn(d, state, c), data, flush)
+        if bs in (1, 32, 256):
+            for c in (57, 58):
+                dbg = state["wg"]["wsp"][6 * 1024 * 1024: 6 * 1024 * 1024 + 20].view(torch.int64)
+                dbg.zero_()
+                _custom_fn(data, state, c, stop=1)
+                torch.cuda.synchronize()
+                v = dbg.tolist()
+                nb = max(v[8], 1)
+                names = ("wfull", "xfull", "lds", "wgwait", "dq", "mma", "drain", "epi")
+                print(f"[clk] bs={bs} wg{c} warps={v[9]} blocks/warp={v[8] / max(v[9], 1):.1f} clk/block: " +
+                      " ".join(f"{n}={v[k] / nb:.0f}" for k, n in enumerate(names)), flush=True)
         txt = " ".join(f"{k}={v:.1f}" for k, v in res.items())
         print(f"[sweep] bs={bs} local={int(cnt.sum())} distinct={nd} maxcnt={int(cnt.max())} "
               f"MB={nd * per_expert / 1e6:.0f} | {txt}", flush=True)
@@ -1406,6 +1417,11 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
     const int boff = (cw >> 1) * SUBB + ((cw & 1) * 4 + (warp & 3)) * 576;   // this warp's m16 tile in a stage
     float acc[NA];
     uint32_t A[2][4][4];
+    unsigned long long tb[8] = {0, 0, 0, 0, 0, 0, 0, 0};   // DBG4: clock64 buckets
+    long long tl = 0, nblk = 0;
+    auto ts = [&](int k) {
+      if constexpr (DBG == 4) { const long long tn = clock64(); tb[k] += tn - tl; tl = tn; }
+    };
     int wslot = 0, xslot = 0;
     uint32_t wph = 0, xph = 0;
     for (int u = u0; u < u1;) {
@@ -1419,8 +1435,10 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
       for (int i = 0; i < NA; ++i) acc[i] = 0.f;
       int xcur = 0, xprev = 0;
       uint32_t xb = 0;
+      if (DBG == 4) tl = clock64();
       for (int ws = s0; ws < s1; ++ws) {
         mbar_wait(su32(wfull + wslot), wph);
+        ts(0);
 #pragma unroll
         for (int kk = 0; kk < KBS; ++kk) {
           const int b = (ws - s0) * KBS + kk;     // k64 block within the segment; kk parity == b parity
@@ -1431,6 +1449,7 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
             xprev = xcur;
             xcur = xslot;
             if (++xslot == SX) { xslot = 0; xph ^= 1; }
+            ts(1);
           }
           const uint8_t* blk = sw + wslot * WST + kk * 4608 + boff;
           const uint4 q = *reinterpret_cast<const uint4*>(blk + lane * 16);
@@ -1444,6 +1463,7 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
           } else {
             s8 = *reinterpret_cast<const uint2*>(blk + 512 + g * 8);
           }
+          ts(2);
           if (kk == KBS - 1) {
             __syncwarp();
             if (lane == 0) mbar_arrive(su32(wempty + wslot));
@@ -1451,6 +1471,7 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
           }
           wg_wait<1>();
           if ((kk & 1) == 1 && b >= 3 && lane == 0) mbar_arrive(su32(xempty + xprev));
+          ts(3);
           uint32_t (&a)[4][4] = A[kk & 1];
           if (PK) {
             const uint32_t w4[4] = {q.x, q.y, q.z, q.w};
@@ -1468,13 +1489,17 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
             dq_step<2>(q.z, s8, a[2]);
             dq_step<3>(q.w, s8, a[3]);
           }
+          ts(4);
           wg_fence();
           mma_sw<NT>(nb8, acc, a, xb + (kk & 1) * (NT * 128));
           wg_commit();
+          ts(5);
+          ++nblk;
         }
       }
       wg_wait<0>();
       if (lane == 0) mbar_arrive(su32(xempty + xcur));
+      ts(6);
       bool fin = true;
       if (s0 != 0 || s1 != NWS) {
         // ---- stream-K fixup: publish raw partial; the last segment to arrive sums all (in CTA order) ----
@@ -1562,7 +1587,14 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
           }
         }
       }
+      ts(7);
       u += s1 - s0;
+    }
+    if (DBG == 4 && lane == 0) {
+      unsigned long long* dbg = reinterpret_cast<unsigned long long*>(p.wsp + 6 * 1024 * 1024);
+      for (int k = 0; k < 8; ++k) atomicAdd(dbg + k, tb[k]);
+      atomicAdd(dbg + 8, (unsigned long long)nblk);
+      atomicAdd(dbg + 9, 1ull);
     }
   }
 }
@@ -1598,9 +1630,9 @@ std::vector<int64_t> wg_attrs_t() {
   X(51, 32, 4, 0, 0)     \
   X(52, 32, 4, 1, 0)     \
   X(53, 64, 4, 1, 0)     \
-  X(54, 32, 2, 1, 0)     \
-  X(55, 128, 2, 1, 0)    \
-  X(56, 32, 4, 1, 3)
+  X(56, 32, 4, 1, 3)     \
+  X(57, 32, 4, 1, 4)     \
+  X(58, 32, 2, 1, 4)
 
 void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
             torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start, torch::Tensor wsp,
@@ -1660,8 +1692,8 @@ void moe_xperm(torch::Tensor x, torch::Tensor y);
 std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg);
 """
 
-WG_CFGS = {51: (32, 0), 52: (32, 1), 53: (64, 1), 54: (32, 1), 55: (128, 1)}   # cfg id -> (NT, PK); match C++ WG_CFGS
-WG_DBG = {56: (32, 1)}   # timing-only variants (wrong output by design), never validated or routed
+WG_CFGS = {51: (32, 0), 52: (32, 1), 53: (64, 1)}   # cfg id -> (NT, PK); match C++ WG_CFGS
+WG_DBG = {56: (32, 1), 57: (32, 1), 58: (32, 1)}   # timing-only variants (wrong output by design), never validated or routed
 
 
 def _wg_max_m(nt):
