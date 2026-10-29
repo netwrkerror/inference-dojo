@@ -2369,8 +2369,124 @@ def _ok(c):
     return c[0] < VAL_TOL[0] and c[1] < VAL_TOL[1] and c[2] >= VAL_TOL[2]
 
 
+def _rms32(x, eps=RMS_EPS):
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+
+
+def _rope32(x, pos, theta):
+    d = x.shape[-1]
+    inv_freq = 1.0 / (theta ** (torch.arange(0, d, 2, device=x.device).float() / d))
+    ang = pos.float()[:, None, None] * inv_freq
+    even, odd = x[..., 0::2], x[..., 1::2]
+    return torch.stack([even * ang.cos() - odd * ang.sin(), even * ang.sin() + odd * ang.cos()], -1).flatten(-2)
+
+
+def _ref_attn(data, qkv):
+    """FP32 attention + output norm x sigmoid(gate) (queries unrounded), as the starter computes it.
+    Writes the new FP8 cache rows like the kernels do."""
+    cfg = data["config"]
+    batch, length = cfg["batch"], cfg["q_len"]
+    hq, hkv, d, page = cfg["num_q_heads"], cfg["num_kv_heads"], cfg["head_dim"], cfg["page_size"]
+    q, k, v, g = qkv.float().split([hq * d, hkv * d, hkv * d, hq * d], dim=-1)
+    pos = data["positions"]
+    q, k = _rms32(q.reshape(-1, hq, d)), _rms32(k.reshape(-1, hkv, d))
+    if cfg["rope_theta"]:
+        q, k = _rope32(q, pos, cfg["rope_theta"]), _rope32(k, pos, cfg["rope_theta"])
+    q = q * cfg["qk_scale_factor"]
+    table, slots = data["page_table"].long(), data["cache_loc"]
+    kc, vc = data["k_cache"].view(-1, hkv, d), data["v_cache"].view(-1, hkv, d)
+    ks, vs = data["k_scale"], data["v_scale"]
+    kc[slots] = (k / ks).to(FP8)
+    vc[slots] = (v.reshape(-1, hkv, d) / vs).to(FP8)
+    t = torch.arange(table.shape[1] * page, device=qkv.device)
+    pos = pos.view(batch, length)
+    q = q.view(batch, length, hkv, hq // hkv, d)
+    out = torch.empty((batch, length, hq, d), device=qkv.device)
+    for b in range(batch):
+        n = int(data["cache_seqlens"][b])
+        tb = t[:n]
+        rows = table[b].clamp(min=0)[tb // page] * page + tb % page
+        keys, vals = kc[rows].float() * ks, vc[rows].float() * vs
+        visible = tb[None, :] <= pos[b][:, None]
+        if cfg["window"]:
+            visible &= tb[None, :] > pos[b][:, None] - cfg["window"]
+        att = torch.einsum("lkgd,skd->lkgs", q[b], keys) * cfg["sm_scale"]
+        att = att.masked_fill(~visible[:, None, None, :], float("-inf")).softmax(-1)
+        out[b] = torch.einsum("lkgs,skd->lkgd", att, vals).reshape(length, hq, d)
+    return (_rms32(out).reshape(-1, hq * d) * torch.sigmoid(g))
+
+
+def _attn_ours(data, qkv):
+    route = _attn_route(data["config"])
+    d2 = dict(data)
+    d2["qkv"] = qkv
+    o = _fa3pre(d2) if route == "fa3pre" else _cluster(d2, route)
+    return o.reshape(qkv.shape[0], -1), route
+
+
+def _validate_attn(state):
+    """Attention swap vs an FP32 reference, against SGLang's own error (as the judge bounds it), plus the new cache
+    rows; then the whole layer with the swap under graph capture vs eager. Returns True if every case passes."""
+    ok = True
+    for i, case in enumerate(VAL_CASES):
+        b, ctx, layer, ql, spread, page, kvs, ls = case
+        data = _gen_input(b, ctx, layer, 9100 + i, ql, spread, page, kvs, ls)
+        qkv = _gemm(data["attn_input"], state["dense"]["qkv_gate"])
+        if _attn_route(data["config"]) is None:
+            continue
+        ds, do, dr = _clone(data), _clone(data), _clone(data)
+        o_s = _attn_sglang(ds, qkv, state).float()
+        o_o, route = _attn_ours(do, qkv)
+        o_r = _ref_attn(dr, qkv)
+        e_s = float((o_s - o_r).norm() / o_r.norm())
+        e_o = float((o_o.float() - o_r).norm() / o_r.norm())
+        row_o = float(((o_o.float() - o_r).norm(dim=-1) / o_r.norm(dim=-1).clamp(min=1e-6)).max())
+        loc = data["cache_loc"]
+        hkv = data["config"]["num_kv_heads"]
+        kc_err = max(float((x[c].view(-1, hkv * 64)[loc].float() - y[c].view(-1, hkv * 64)[loc].float()).norm()
+                           / y[c].view(-1, hkv * 64)[loc].float().norm()) for x, y in ((do, ds),) for c in ("k_cache", "v_cache"))
+        good = e_o <= 1.5 * e_s + 2e-3 and row_o < 0.3 and kc_err < 0.04
+        print(f"[attn] {case} {route}: ours {e_o:.2e} sglang {e_s:.2e} worst row {row_o:.2e} cache {kc_err:.2e} "
+              f"{'ok' if good else 'FAIL'}", flush=True)
+        ok &= good
+    if not ok:
+        return False
+    full = {op: True for op in OPS}
+    for i, case in enumerate(VAL_CASES[:6]):
+        b, ctx, layer, ql, spread, page, kvs, ls = case
+        data = _gen_input(b, ctx, layer, 9200 + i, ql, spread, page, kvs, ls)
+        eager = _layer(_clone(data), state, full)
+        d0 = _clone(data)
+        _layer(_clone(data), state, full)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gout = _layer(d0, state, full)
+        for k, v in data.items():
+            if isinstance(v, torch.Tensor):
+                d0[k].copy_(v)
+        graph.replay()
+        c = _cmp(gout, eager, state["coef"], data["stream"])
+        print(f"[attn graph] {case}: hidden {c[0]:.2e} resid {c[1]:.2e} ids {c[2]:.3f}", flush=True)
+        if not (c[0] < 1e-3 and c[2] == 1.0):
+            ok = False
+        del graph
+    return ok
+
+
 def _validate_layer(state, opt):
-    """Whole-layer path with the swaps vs the SGLang path, eager + graph replays; switch off failing swaps."""
+    """Whole-layer path with the swaps vs the SGLang path, eager + graph replays; switch off failing swaps.
+    The attention swap is checked on its own (_validate_attn): it rounds queries to FP8 differently from SGLang."""
+    if opt["attn"]:
+        opt["attn"] = _validate_attn(state)
+    attn, opt["attn"] = opt["attn"], False
+    try:
+        _validate_layer_rest(state, opt)
+    finally:
+        opt["attn"] = attn
+
+
+def _validate_layer_rest(state, opt):
     bad = []
     for i, case in enumerate(VAL_CASES):
         c = _run_val(state, opt, case, 7000 + i)
