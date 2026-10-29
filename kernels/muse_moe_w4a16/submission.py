@@ -33,7 +33,7 @@ from nvfp4 import dequantize
 PROFILE = True  # diagnostics in prepare(); must be False in anything submitted
 # custom config per bs (scored shapes); other bs use _pick_cfg. Fallback when the custom path
 # is unavailable: SGLang Marlin, with block_size_m=16 at bs >= 128 (check 1 sweep).
-ROUTE = {1: 10, 8: 10, 16: 10, 32: 21, 128: 22, 256: 22}
+ROUTE = {1: 10, 8: 10, 16: 10, 32: "base", 128: "base", 256: "base"}
 BASE_BSM = {128: 16, 256: 16}
 
 
@@ -82,8 +82,9 @@ void moe_gemm(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, tor
 void moe_finalize(torch::Tensor y, torch::Tensor ss, torch::Tensor ids, torch::Tensor tw,
                   torch::Tensor nw, torch::Tensor out, int64_t local_start);
 std::vector<int64_t> moe_attrs(int64_t mode, int64_t cfg);
-void moe_wg(int64_t mode, int64_t nt, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
+void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
             torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start);
+std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg);
 """
 
 CUDA_SRC = r"""
@@ -720,8 +721,8 @@ def _custom_prepare(weights, start, count):
 
 def _custom_fn(data, state, cfg, stop=3):
     """cfg = layout * 10 + config id; ids in WG_CFGS run the v3 wg kernel."""
-    if cfg in WG_CFGS:
-        return _wg_fn(data, state, WG_CFGS[cfg], stop)
+    if cfg in WG_CFGS or cfg in WG_DBG:
+        return _wg_fn(data, state, cfg, stop)
     ext = state["ext"]
     layout, cfg = divmod(cfg, 10)
     cb = state["custom"][layout]
@@ -844,7 +845,7 @@ def prepare(weights):
         state["ext"] = load_inline(
             name="moe_w4a16_v6", cpp_sources=CPP_DECL,
             cuda_sources=CUDA_SRC + WG_HEAD + _wgmma_decls(tuple(range(8, 129, 8))) + WG_BODY,
-            functions=["moe_gemm", "moe_finalize", "moe_attrs", "moe_wg"],
+            functions=["moe_gemm", "moe_finalize", "moe_attrs", "moe_wg", "moe_wg_attrs"],
             extra_cuda_cflags=["-O3", "-std=c++20", "-gencode=arch=compute_90a,code=sm_90a", "-lineinfo"]
             + (["-Xptxas=-v"] if PROFILE else []),
             verbose=PROFILE)
@@ -1039,26 +1040,30 @@ def _time_graph(fn, data, flush, reps=25):
 
 
 def _sweep(weights, state):
+    ext = state["ext"]
+    for c in list(WG_CFGS) + list(WG_DBG):
+        a1, a2 = ext.moe_wg_attrs(1, c), ext.moe_wg_attrs(2, c)
+        print(f"[attrs] wg{c} regs g1={a1[0]} g2={a2[0]} local={a1[1]}/{a2[1]}", flush=True)
     flush = torch.empty(32 * 1024 * 1024, dtype=torch.float32, device="cuda").normal_()
     per_expert = 3 * 4096 * 4096 * (0.5 + 1 / 16)
-    print("[sweep] us, event-timed graph replay after cold-L2 read flush (judge ~ -4us fixed cost)", flush=True)
+    print("[sweep] us, event-timed graph replay after cold-L2 read flush (judge ~ -4us fixed cost); gN = GEMM1 only", flush=True)
     for bs in (1, 16, 32, 8, 128, 256):
         data = _gen_input(bs, 1000 + bs)
         ids = data["topk_ids"].long()
         loc = ids[(ids >= 0) & (ids < 32)]
         cnt = torch.bincount(loc, minlength=32)
         nd = int((cnt > 0).sum())
-        res = {"base": _time_graph(lambda d: _base_fn(d, state, bsm=BASE_BSM.get(bs)), data, flush),
-               "ship": _time_graph(lambda d: kernel_fn(d, state), data, flush)}
-        for c in [10] + list(WG_CFGS):
-            if c in state["good"] and bs <= CFG_MAX_M[c] and (c != 10 or bs <= 32):
-                res[f"c{c}"] = _time_graph(lambda d, c=c: _custom_fn(d, state, c), data, flush)
-        wgs = [k for k in res if k in ("c21", "c22", "c23")]
-        if wgs:
-            best = min(wgs, key=lambda k: res[k])
-            c = int(best[1:])
-            res[f"{best}g1"] = _time_graph(lambda d: _custom_fn(d, state, c, stop=1), data, flush)
-            res[f"{best}g12"] = _time_graph(lambda d: _custom_fn(d, state, c, stop=2), data, flush)
+        res = {"base": _time_graph(lambda d: _base_fn(d, state, bsm=BASE_BSM.get(bs)), data, flush)}
+        if bs <= 32:
+            res["c10"] = _time_graph(lambda d: _custom_fn(d, state, 10), data, flush)
+        if bs in (1, 32, 128, 256):
+            for c in list(WG_CFGS) + list(WG_DBG):
+                if (c in WG_DBG or c in state["good"]) and bs <= CFG_MAX_M.get(c, 0):
+                    res[f"g{c}"] = _time_graph(lambda d, c=c: _custom_fn(d, state, c, stop=1), data, flush)
+        g1 = [k for k in res if k.startswith("g") and int(k[1:]) in WG_CFGS]
+        for k in sorted(g1, key=lambda k: res[k])[:2]:
+            c = int(k[1:])
+            res[f"c{c}"] = _time_graph(lambda d: _custom_fn(d, state, c), data, flush)
         txt = " ".join(f"{k}={v:.1f}" for k, v in res.items())
         print(f"[sweep] bs={bs} local={int(cnt.sum())} distinct={nd} maxcnt={int(cnt.max())} "
               f"MB={nd * per_expert / 1e6:.0f} | {txt}", flush=True)
@@ -1192,13 +1197,21 @@ template <int NT> struct WCfg {
   static constexpr int FIXED = SW * WST + XRING + (2 * SW + 2 * SX) * 8 + NMISC * 4;
 };
 
-// 384 threads: warp 0 = weight producer (bulk copies), warps 1-3 = activation producers (cp.async gathers),
-// warps 4-11 = two consumer warpgroups of 64 weight rows each. Work item = (expert, token chunk, 128-row tile).
-template <int MODE, int NT>
-__global__ void __launch_bounds__(384, 1) wg_kernel(const P p) {
-  constexpr int TPE = MODE == 1 ? 64 : 32;
+// 128 + CW*128 threads: warp 0 = weight producer (bulk copies), warps 1-3 = activation producers (cp.async
+// gathers), then CW consumer warpgroups of 64 weight rows each. Work item = (expert, token chunk, CW*64-row tile).
+// W stage = CW*64 rows x KBS k64 blocks (= 18 KB, CW/2 bulk copies). NACC: independent accumulators (alternate per
+// k64 block) to shorten the dependent wgmma chain. DBG (timing only): 1 = skip wgmma, 2 = skip dequant.
+template <int MODE, int NT, int CW, int NACC, int DBG>
+__global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
+  constexpr int NTH = 128 + CW * 128;
+  constexpr int ROWS = CW * 64;
+  constexpr int TPE = (MODE == 1 ? 8192 : 4096) / ROWS;
+  constexpr int KBS = 8 / CW;                 // k64 blocks per W stage
+  constexpr int NWS = 64 / KBS;               // W stages per item
+  constexpr int SUBB = KBS * 4608;            // bytes per 128-row subtile per stage
   constexpr int XST = WCfg<NT>::XST;
   constexpr int SX = WCfg<NT>::SX;
+  constexpr int NCW = CW * 4;                 // consumer warps
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sw = smem;
   uint8_t* sx = smem + SW * WST;
@@ -1218,15 +1231,15 @@ __global__ void __launch_bounds__(384, 1) wg_kernel(const P p) {
   unsigned* s_bits = reinterpret_cast<unsigned*>(s_list + npairs);
 
   if (tid == 0) {
-    for (int s = 0; s < SW; ++s) { mbar_init(su32(wfull + s), 1); mbar_init(su32(wempty + s), 8); }
-    for (int s = 0; s < SX; ++s) { mbar_init(su32(xfull + s), 96); mbar_init(su32(xempty + s), 8); }
+    for (int s = 0; s < SW; ++s) { mbar_init(su32(wfull + s), 1); mbar_init(su32(wempty + s), NCW); }
+    for (int s = 0; s < SX; ++s) { mbar_init(su32(xfull + s), 96); mbar_init(su32(xempty + s), NCW); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   // ---- per-CTA deterministic sort of local (token, slot) pairs by expert, token order (as v2) ----
   if (tid < 32) s_cnt[tid] = 0;
-  for (int i = tid; i < 32 * nw; i += 384) s_bits[i] = 0u;
+  for (int i = tid; i < 32 * nw; i += NTH) s_bits[i] = 0u;
   __syncthreads();
-  for (int i = tid; i < npairs; i += 384) {
+  for (int i = tid; i < npairs; i += NTH) {
     const int e = p.ids[i] - p.local_start;
     if ((unsigned)e < 32u) {
       const int tk = i >> 3;
@@ -1262,7 +1275,7 @@ __global__ void __launch_bounds__(384, 1) wg_kernel(const P p) {
     if (lane == 31) s_misc[1] = inc2 * TPE;
   }
   __syncthreads();
-  for (int i = tid; i < npairs; i += 384) {
+  for (int i = tid; i < npairs; i += NTH) {
     const int e = p.ids[i] - p.local_start;
     if ((unsigned)e < 32u) {
       const int tk = i >> 3;
@@ -1276,11 +1289,10 @@ __global__ void __launch_bounds__(384, 1) wg_kernel(const P p) {
   const int n_active = s_misc[0];
   const int total = s_misc[1];
   if (MODE == 1 && blockIdx.x == 0) {
-    for (int i = tid; i < s_start[32]; i += 384) p.ss[s_list[i]] = 0.f;
+    for (int i = tid; i < s_start[32]; i += NTH) p.ss[s_list[i]] = 0.f;
   }
   if ((int)blockIdx.x >= total) return;
 
-  // item w -> (local expert e, token chunk ch, tile); an expert's items are chunk-major
   auto decode = [&](int w, int& e, int& ch, int& tile) {
     int j = 0;
     while (j + 1 < n_active && s_istart[j + 1] <= w) ++j;
@@ -1300,11 +1312,14 @@ __global__ void __launch_bounds__(384, 1) wg_kernel(const P p) {
       for (int w = blockIdx.x; w < total; w += gridDim.x) {
         int e, ch, tile;
         decode(w, e, ch, tile);
-        const uint8_t* src = p.W + (size_t)(e * TPE + tile) * (16 * WST);
-        for (int s = 0; s < 16; ++s) {
+        const uint8_t* src = p.W + ((size_t)e * (MODE == 1 ? 64 : 32) + (size_t)tile * (CW / 2)) * (64 * 4608);
+        for (int s = 0; s < NWS; ++s) {
           mbar_wait(su32(wempty + slot), ph ^ 1);
           mbar_expect_tx(su32(wfull + slot), WST);
-          bulk_g2s_ef(su32(sw + slot * WST), src + s * WST, WST, su32(wfull + slot), pol);
+#pragma unroll
+          for (int b = 0; b < CW / 2; ++b)
+            bulk_g2s_ef(su32(sw + slot * WST + b * SUBB), src + (size_t)b * (64 * 4608) + s * SUBB, SUBB,
+                        su32(wfull + slot), pol);
           if (++slot == SW) { slot = 0; ph ^= 1; }
         }
       }
@@ -1340,9 +1355,11 @@ __global__ void __launch_bounds__(384, 1) wg_kernel(const P p) {
     }
   } else {
     // ---------------- consumers ----------------
-    const int mtl = ((warp >> 2) - 1) * 4 + (warp & 3);   // m16 tile within the 128-row tile
-    float acc[NT / 2];
+    const int cw = (warp >> 2) - 1;
+    const int boff = (cw >> 1) * SUBB + ((cw & 1) * 4 + (warp & 3)) * 576;   // this warp's m16 tile in a stage
+    float acc[NACC][NT / 2];
     uint32_t A[2][4][4];
+    uint32_t sink = 0;
     int wslot = 0, xslot = 0;
     uint32_t wph = 0, xph = 0;
     for (int w = blockIdx.x; w < total; w += gridDim.x) {
@@ -1352,46 +1369,64 @@ __global__ void __launch_bounds__(384, 1) wg_kernel(const P p) {
       const int nb8 = (valid + 7) >> 3;
       const int* lst = s_list + s_start[e] + ch * NT;
 #pragma unroll
-      for (int i = 0; i < NT / 2; ++i) acc[i] = 0.f;
-      int xlast = 0;
-      for (int ws = 0; ws < 16; ++ws) {
-        mbar_wait(su32(wfull + wslot), wph);
-        int xfirst = 0;
-        uint32_t xb = 0;
+      for (int a = 0; a < NACC; ++a)
 #pragma unroll
-        for (int k4 = 0; k4 < 4; ++k4) {
-          if ((k4 & 1) == 0) {
+        for (int i = 0; i < NT / 2; ++i) acc[a][i] = 0.f;
+      int xcur = 0, xprev = 0;
+      uint32_t xb = 0;
+      for (int ws = 0; ws < NWS; ++ws) {
+        mbar_wait(su32(wfull + wslot), wph);
+#pragma unroll
+        for (int kk = 0; kk < KBS; ++kk) {
+          const int b = ws * KBS + kk;     // k64 block within the item; kk parity == b parity
+          if ((kk & 1) == 0) {
             mbar_wait(su32(xfull + xslot), xph);
             fence_async();
             xb = su32(sx + xslot * XST);
-            if (k4 == 0) xfirst = xslot; else xlast = xslot;
+            xprev = xcur;
+            xcur = xslot;
             if (++xslot == SX) { xslot = 0; xph ^= 1; }
           }
-          const uint8_t* blk = sw + wslot * WST + k4 * 4608 + mtl * 576;
+          const uint8_t* blk = sw + wslot * WST + kk * 4608 + boff;
           const uint4 q = *reinterpret_cast<const uint4*>(blk + lane * 16);
           const uint2 s8 = *reinterpret_cast<const uint2*>(blk + 512 + g * 8);
-          if (k4 == 3) {
+          if (kk == KBS - 1) {
             __syncwarp();
             if (lane == 0) mbar_arrive(su32(wempty + wslot));
             if (++wslot == SW) { wslot = 0; wph ^= 1; }
           }
-          wg_wait<1>();
-          if (k4 == 1 && ws > 0 && lane == 0) mbar_arrive(su32(xempty + (xfirst == 0 ? SX - 1 : xfirst - 1)));
-          if (k4 == 3 && lane == 0) mbar_arrive(su32(xempty + xfirst));
-          dq_step<0>(q.x, s8, A[k4 & 1][0]);
-          dq_step<1>(q.y, s8, A[k4 & 1][1]);
-          dq_step<2>(q.z, s8, A[k4 & 1][2]);
-          dq_step<3>(q.w, s8, A[k4 & 1][3]);
-          wg_fence();
-          mma_sw<NT>(nb8, acc, A[k4 & 1], xb + (k4 & 1) * (NT * 128));
-          wg_commit();
+          if (DBG != 1) wg_wait<1>();
+          if ((kk & 1) == 1 && b >= 3 && lane == 0) mbar_arrive(su32(xempty + xprev));
+          uint32_t (&a)[4][4] = A[kk & 1];
+          if (DBG == 2) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { a[i][0] = q.x ^ s8.x; a[i][1] = q.y; a[i][2] = q.z; a[i][3] = q.w ^ s8.y; }
+          } else {
+            dq_step<0>(q.x, s8, a[0]);
+            dq_step<1>(q.y, s8, a[1]);
+            dq_step<2>(q.z, s8, a[2]);
+            dq_step<3>(q.w, s8, a[3]);
+          }
+          if (DBG == 1) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sink ^= a[i][0] ^ a[i][1] ^ a[i][2] ^ a[i][3];
+          } else {
+            wg_fence();
+            mma_sw<NT>(nb8, acc[(kk & 1) % NACC], a, xb + (kk & 1) * (NT * 128));
+            wg_commit();
+          }
         }
       }
-      wg_wait<0>();
-      if (lane == 0) mbar_arrive(su32(xempty + xlast));
+      if (DBG != 1) wg_wait<0>();
+      if (lane == 0) mbar_arrive(su32(xempty + xcur));
       // ---------------- epilogue ----------------
+      if (NACC > 1) {
+#pragma unroll
+        for (int i = 0; i < NT / 2; ++i) acc[0][i] += acc[NACC - 1][i];
+      }
+      if (DBG == 1 && sink == 0x9E3779B9u) acc[0][0] += 1.f;
       const float al = p.alpha[e];
-      const int mt = tile * 8 + mtl;
+      const int mt = tile * (ROWS / 16) + cw * 4 + (warp & 3);
       if (MODE == 1) {
         const int i = mt * 8 + g;
 #pragma unroll
@@ -1401,8 +1436,8 @@ __global__ void __launch_bounds__(384, 1) wg_kernel(const P p) {
             for (int h = 0; h < 2; ++h) {
               const int col = n * 8 + 2 * t + h;
               if (col < valid) {
-                const float gt = bf16r(acc[n * 4 + h] * al);
-                const float up = bf16r(acc[n * 4 + 2 + h] * al);
+                const float gt = bf16r(acc[0][n * 4 + h] * al);
+                const float up = bf16r(acc[0][n * 4 + 2 + h] * al);
                 p.out[(size_t)lst[col] * KDIM + i] = __float2bfloat16_rn(gt / (1.f + __expf(-gt)) * up);
               }
             }
@@ -1421,8 +1456,8 @@ __global__ void __launch_bounds__(384, 1) wg_kernel(const P p) {
               float v = 0.f;
               if (col < valid) {
                 const int pr = lst[col];
-                const __nv_bfloat16 y0 = __float2bfloat16_rn(acc[n * 4 + h] * al);
-                const __nv_bfloat16 y1 = __float2bfloat16_rn(acc[n * 4 + 2 + h] * al);
+                const __nv_bfloat16 y0 = __float2bfloat16_rn(acc[0][n * 4 + h] * al);
+                const __nv_bfloat16 y1 = __float2bfloat16_rn(acc[0][n * 4 + 2 + h] * al);
                 p.out[(size_t)pr * KDIM + o0] = y0;
                 p.out[(size_t)pr * KDIM + o1] = y1;
                 const float z0 = __bfloat162float(y0) * w0, z1 = __bfloat162float(y1) * w1;
@@ -1440,9 +1475,9 @@ __global__ void __launch_bounds__(384, 1) wg_kernel(const P p) {
   }
 }
 
-template <int MODE, int NT>
+template <int MODE, int NT, int CW, int NACC, int DBG>
 void wg_launch(const P& p, cudaStream_t st) {
-  auto kern = wg_kernel<MODE, NT>;
+  auto kern = wg_kernel<MODE, NT, CW, NACC, DBG>;
   const size_t smem = (size_t)WCfg<NT>::FIXED + (size_t)p.M * 8 * 4 + (size_t)32 * ((p.M + 31) / 32) * 4;
   TORCH_CHECK(smem <= 232448, "moe_wg: smem too large for M=", p.M);
   static bool set = false;
@@ -1451,12 +1486,34 @@ void wg_launch(const P& p, cudaStream_t st) {
     set = true;
   }
   const int nsm = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-  kern<<<nsm, 384, smem, st>>>(p);
+  kern<<<nsm, 128 + CW * 128, smem, st>>>(p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <int MODE, int NT, int CW, int NACC, int DBG>
+std::vector<int64_t> wg_attrs_t() {
+  cudaFuncAttributes a;
+  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, wg_kernel<MODE, NT, CW, NACC, DBG>));
+  return {(int64_t)a.numRegs, (int64_t)a.localSizeBytes};
 }
 }  // namespace wg
 
-void moe_wg(int64_t mode, int64_t nt, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
+// id, NT, CW, NACC, DBG  (ids must match WG_CFGS in Python)
+#define WG_CFGS(X)       \
+  X(21, 32, 2, 1, 0)     \
+  X(22, 64, 2, 1, 0)     \
+  X(23, 128, 2, 1, 0)    \
+  X(24, 32, 2, 2, 0)     \
+  X(25, 32, 4, 1, 0)     \
+  X(26, 32, 4, 2, 0)     \
+  X(27, 64, 4, 1, 0)     \
+  X(28, 64, 2, 2, 0)     \
+  X(31, 32, 2, 1, 1)     \
+  X(32, 32, 2, 1, 2)     \
+  X(33, 32, 4, 1, 1)     \
+  X(34, 32, 4, 1, 2)
+
+void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
             torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start) {
   wg::P p;
   p.B = reinterpret_cast<const uint8_t*>(B.data_ptr());
@@ -1470,24 +1527,38 @@ void moe_wg(int64_t mode, int64_t nt, torch::Tensor B, torch::Tensor ids, torch:
   p.local_start = (int)local_start;
   cudaStream_t st = at::cuda::getCurrentCUDAStream();
   TORCH_CHECK(mode == 1 || mode == 2, "moe_wg: bad mode");
-#define WG_CASE(n)                                               \
-  if (nt == n) {                                                 \
-    if (mode == 1) wg::wg_launch<1, n>(p, st);                   \
-    else wg::wg_launch<2, n>(p, st);                             \
-    return;                                                      \
+  switch ((int)cfg) {
+#define WG_LAUNCH(id, ...)                                   \
+    case id:                                                 \
+      if (mode == 1) wg::wg_launch<1, __VA_ARGS__>(p, st);   \
+      else wg::wg_launch<2, __VA_ARGS__>(p, st);             \
+      return;
+    WG_CFGS(WG_LAUNCH)
+#undef WG_LAUNCH
+    default: TORCH_CHECK(false, "moe_wg: bad cfg ", cfg);
   }
-  WG_CASE(32) WG_CASE(64) WG_CASE(128)
-#undef WG_CASE
-  TORCH_CHECK(false, "moe_wg: bad nt ", nt);
+}
+
+std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg) {
+  switch ((int)cfg) {
+#define WG_ATTRS(id, ...)                                    \
+    case id: return mode == 1 ? wg::wg_attrs_t<1, __VA_ARGS__>() : wg::wg_attrs_t<2, __VA_ARGS__>();
+    WG_CFGS(WG_ATTRS)
+#undef WG_ATTRS
+    default: TORCH_CHECK(false, "moe_wg_attrs: bad cfg ", cfg);
+  }
+  return {};
 }
 """
 
 WG_DECL = r"""
-void moe_wg(int64_t mode, int64_t nt, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
+void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
             torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start);
+std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg);
 """
 
-WG_CFGS = {21: 32, 22: 64, 23: 128}   # cfg id -> NT (tokens per chunk)
+WG_CFGS = {21: 32, 22: 64, 23: 128, 24: 32, 25: 32, 26: 32, 27: 64, 28: 64}   # cfg id -> NT (must match WG_CFGS in C++)
+WG_DBG = {31: 32, 32: 32, 33: 32, 34: 32}   # timing-only variants (wrong output by design), never validated or routed
 
 
 def _wg_max_m(nt):
@@ -1506,7 +1577,7 @@ def _wg_prepare(weights, start, count):
     return {"w13": w13, "w2": w2}
 
 
-def _wg_fn(data, state, nt, stop=3):
+def _wg_fn(data, state, cfg, stop=3):
     ext = state["ext"]
     cb = state["custom"][0]
     wb = state["wg"]
@@ -1526,14 +1597,14 @@ def _wg_fn(data, state, nt, stop=3):
     ss = torch.empty((m * TOP_K,), dtype=torch.float32, device=x.device)
     out = torch.empty((m, H), dtype=torch.bfloat16, device=x.device)
     nw = state["norm_w"]
-    ext.moe_wg(1, nt, x, ids, wb["w13"], cb["a13"], inter, ss, nw, ls)
+    ext.moe_wg(1, cfg, x, ids, wb["w13"], cb["a13"], inter, ss, nw, ls)
     if stop >= 2:
-        ext.moe_wg(2, nt, inter, ids, wb["w2"], cb["a2"], ybuf, ss, nw, ls)
+        ext.moe_wg(2, cfg, inter, ids, wb["w2"], cb["a2"], ybuf, ss, nw, ls)
     if stop >= 3:
         ext.moe_finalize(ybuf, ss, ids, tw, nw, out, ls)
     return out
 
 
-for _c, _nt in WG_CFGS.items():
+for _c, _nt in list(WG_CFGS.items()) + list(WG_DBG.items()):
     CFG_MAX_M[_c] = _wg_max_m(_nt)
-VAL_CFGS = [10, 21, 22, 23]
+VAL_CFGS = [10] + list(WG_CFGS)
