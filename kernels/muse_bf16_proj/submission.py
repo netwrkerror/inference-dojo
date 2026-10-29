@@ -438,34 +438,34 @@ SDEVI long long gtime() { long long t; asm volatile("mov.u64 %0, %%globaltimer;"
 
 template <int N, int K, int MAXM, int S, int KC, int NCW, int MT, int NCL>
 struct Cfg {
-  static constexpr int R = N / NCL, KS = K / CL, NS = KS / KC, SB = R * KC * 2, NT = MAXM / 8, XP = KS * 2 + 16;
+  static constexpr int R = N / NCL, KS = K / CL, NS = KS / KC, SB = R * KC * 2, NT = MAXM / 8, XP = KC * 2 + 16;
+  static constexpr int XSB = MAXM * XP;  // x bytes per stage (rows padded for conflict-free ldmatrix)
   static constexpr int KSTEPS = KC / 16, NTH = 32 * (NCW + 1);
-  static constexpr size_t SMEM = static_cast<size_t>(S) * SB + static_cast<size_t>(MAXM) * XP + (2 * S + 1) * 8;
+  static constexpr size_t SMEM = static_cast<size_t>(S) * (SB + XSB) + 2 * S * 8;
   static_assert(N % NCL == 0 && R == NCW * MT * 16 && KS % KC == 0 && KC % 16 == 0 && MAXM % 8 == 0);
-  static_assert(R * MAXM * 4 <= S * SB, "partials must fit in the ring");
+  static_assert(R * MAXM * 4 <= S * (SB + XSB), "partials must fit in the ring");
   static_assert((R * MAXM / 4) % CL == 0);
 };
 
 // dbg != nullptr records a per-CTA timeline (globaltimer ns): start, x ready, first W, last W, partial parked,
 // reduce done, producer done.
 template <int N, int K, int MAXM, int S, int KC, int NCW, int MT, int NCL>
-__global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(32 * (NCW + 1), 1)
+__global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(32 * (NCW + 1), 2)
 cstream_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w, __nv_bfloat16* __restrict__ out,
                int m, long long* __restrict__ dbg) {
   using C = Cfg<N, K, MAXM, S, KC, NCW, MT, NCL>;
-  constexpr int R = C::R, KS = C::KS, NS = C::NS, SB = C::SB, NT = C::NT, XP = C::XP, KSTEPS = C::KSTEPS;
+  constexpr int R = C::R, KS = C::KS, NS = C::NS, SB = C::SB, NT = C::NT, XP = C::XP, XSB = C::XSB, KSTEPS = C::KSTEPS;
   extern __shared__ __align__(128) uint8_t smem[];
   uint8_t* sw = smem;
   uint8_t* sx = smem + S * SB;
-  uint64_t* full = reinterpret_cast<uint64_t*>(sx + MAXM * XP);
+  uint64_t* full = reinterpret_cast<uint64_t*>(sx + S * XSB);
   uint64_t* empty = full + S;
-  uint64_t* xfull = empty + S;
   cg::cluster_group cluster = cg::this_cluster();
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int r = blockIdx.x % CL, cl = blockIdx.x / CL;
   if (tid == 0) {
-    for (int s = 0; s < S; ++s) { mbar_init(su32(full + s), 1); mbar_init(su32(empty + s), NCW); }
-    mbar_init(su32(xfull), 32);
+    // full: 1 expect_tx arrive (W bulk copy) + 32 cp.async noinc arrives (x rows); empty: one per consumer warp.
+    for (int s = 0; s < S; ++s) { mbar_init(su32(full + s), 33); mbar_init(su32(empty + s), NCW); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
@@ -478,28 +478,29 @@ cstream_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ 
   }
 
   if (warp == 0) {
-    // ---------------- producer ----------------
-    constexpr int XCH = KS / 8;  // 16 B chunks per x row slice
+    // ---------------- producer: per stage, lane 0 bulk-copies the W stage, all lanes cp.async the x slice ----------------
+    constexpr int XCH = KC / 8;  // 16 B chunks per x row per stage
     const __nv_bfloat16* xs = x + r * KS;
-    for (int i = lane; i < m * XCH; i += 32) {
-      const int row = i / XCH, ch = i - row * XCH;
-      cpa16(su32(sx + row * XP + ch * 16), xs + static_cast<size_t>(row) * K + ch * 8);
-    }
-    cpa_arrive(su32(xfull));
-    if (lane == 0) {
-      uint64_t pol;
-      asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
-      const uint8_t* wb = w + static_cast<size_t>(blockIdx.x) * NS * SB;
-      int slot = 0;
-      uint32_t ph = 0;
-      for (int s = 0; s < NS; ++s) {
+    uint64_t pol = 0;
+    if (lane == 0) asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+    const uint8_t* wb = w + static_cast<size_t>(blockIdx.x) * NS * SB;
+    int slot = 0;
+    uint32_t ph = 0;
+    for (int s = 0; s < NS; ++s) {
+      if (lane == 0) {
         mbar_wait(su32(empty + slot), ph ^ 1);
         mbar_expect_tx(su32(full + slot), SB);
         bulk_g2s(su32(sw + slot * SB), wb + static_cast<size_t>(s) * SB, SB, su32(full + slot), pol);
-        if (++slot == S) { slot = 0; ph ^= 1; }
       }
-      if (tl) tl[6] = gtime();
+      __syncwarp();
+      for (int i = lane; i < m * XCH; i += 32) {
+        const int row = i / XCH, ch = i - row * XCH;
+        cpa16(su32(sx + slot * XSB + row * XP + ch * 16), xs + static_cast<size_t>(row) * K + s * KC + ch * 8);
+      }
+      cpa_arrive(su32(full + slot));
+      if (++slot == S) { slot = 0; ph ^= 1; }
     }
+    if (tl && lane == 0) tl[6] = gtime();
     __syncwarp();
   } else {
     // ---------------- consumers ----------------
@@ -509,8 +510,6 @@ cstream_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ 
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
       for (int nt = 0; nt < NT; ++nt) acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.f;
-    mbar_wait(su32(xfull), 0);
-    if (tl && cw == 0 && lane == 0) tl[1] = gtime();
     // ldmatrix row addresses: x4 = two n8 token groups x two k8 halves; x2 = one group.
     const uint32_t xoff = NT >= 2 ? (((lane >> 4) * 8 + (lane & 7)) * XP + ((lane >> 3) & 1) * 16)
                                   : ((lane & 7) * XP + ((lane >> 3) & 1) * 16);
@@ -522,12 +521,13 @@ cstream_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ 
       mbar_wait(su32(full + slot), ph);
       if (tl && cw == 0 && lane == 0) { if (s == 0) tl[2] = gtime(); if (s == NS - 1) tl[3] = gtime(); }
       const uint8_t* st = swl + slot * SB;
+      const uint32_t xst = sx0 + slot * XSB;
 #pragma unroll
       for (int ks = 0; ks < KSTEPS; ++ks) {
         uint4 a[MT];
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) a[mt] = *reinterpret_cast<const uint4*>(st + (mt * KSTEPS + ks) * 512);
-        const uint32_t xb = sx0 + (s * KC + ks * 16) * 2;
+        const uint32_t xb = xst + ks * 32;
         if constexpr (NT == 1) {
           uint32_t b0, b1;
           ldsm2(xb, b0, b1);
@@ -676,26 +676,29 @@ std::vector<int64_t> stream_attrs(int64_t inst) {
 """
 
 # Per weight shape (N, K): stage width KC, consumer warps NCW, m16 tiles per warp MT, clusters NCL
-# (N/NCL rows per cluster = NCW*MT*16; grid = 8*NCL CTAs).
+# (N/NCL rows per cluster = NCW*MT*16; grid = 8*NCL CTAs). NCW <= 9 keeps 2 CTAs/SM within the register file.
 STREAM_SHAPES = {
     (2304, 8192): (64, 9, 1, 16),   # qkv_gate: 144 rows x 1024 K per CTA, 18 KB stages
-    (4096, 8192): (64, 16, 1, 16),  # pooler: 256 x 1024, 32 KB stages
-    (8192, 4096): (32, 16, 2, 16),  # unpooler: 512 x 512, 32 KB stages
-    (8192, 1024): (32, 16, 2, 16),  # o: 512 x 128, 32 KB stages
+    (4096, 8192): (64, 8, 2, 16),   # pooler: 256 x 1024, 32 KB stages
+    (8192, 4096): (32, 8, 4, 16),   # unpooler: 512 x 512, 32 KB stages
+    (8192, 1024): (32, 8, 4, 16),   # o: 512 x 128, 32 KB stages
     (1024, 4096): (64, 4, 1, 16),   # unpooler slice (m <= 8): 64 x 512, 8 KB stages
 }
 STREAM_MAX_STAGES = 8
 STREAM_SMEM_LIMIT = 232448  # 227 KB opt-in per block
+# <= 113 KB per CTA lets two CTAs share an SM, so all 16 eight-CTA clusters are co-resident (at 1 CTA/SM only 15
+# fit: the GPCs leave 12 SMs a cluster can't use; check 69be39f003404150).
+STREAM_SMEM_BUDGET = 115_000
 # Layer -> largest m routed to the stream kernel (0 = never).
 STREAM_MAX_M = {"qkv_gate": 32, "unpooler": 8}
 STREAM_LAYERS = ("qkv_gate", "o", "pooler", "unpooler")
 STREAM_PROFILE = True  # diagnostics in prepare(): timings + per-CTA timelines. False in anything submitted.
-STREAM_PROFILE_STAGES = (3, 4, 6)  # extra ring depths built for qkv at MAXM 8 when profiling
+STREAM_PROFILE_STAGES = (3, 6)  # extra ring depths built for qkv at MAXM 8 when profiling
 
 
-def _stream_stages(n: int, k: int, maxm: int, kc: int, ncl: int) -> int:
-    sb, ns, xp = (n // ncl) * kc * 2, k // 8 // kc, k // 8 * 2 + 16
-    return min(ns, STREAM_MAX_STAGES, (STREAM_SMEM_LIMIT - maxm * xp - 256) // sb)
+def _stream_stages(n: int, k: int, maxm: int, kc: int, ncl: int, budget: int = None) -> int:
+    sb, ns, xsb = (n // ncl) * kc * 2, k // 8 // kc, maxm * (kc * 2 + 16)
+    return min(ns, STREAM_MAX_STAGES, ((budget or STREAM_SMEM_BUDGET) - 256) // (sb + xsb))
 
 
 def _stream_instances() -> list:
@@ -706,8 +709,9 @@ def _stream_instances() -> list:
             inst.append((n, k, mm, _stream_stages(n, k, mm, kc, ncl), kc, ncw, mt, ncl))
     if STREAM_PROFILE:
         inst += [(2304, 8192, 8, s, 64, 9, 1, 16) for s in STREAM_PROFILE_STAGES]
-        inst += [(2304, 8192, 8, 8, 64, 12, 1, 12),   # 12 clusters x 192 rows = 96 CTAs
-                 (4096, 8192, 8, 6, 32, 16, 2, 8)]    # 8 clusters x 512 rows = 64 CTAs
+        big = lambda n, k, mm, kc, ncl: _stream_stages(n, k, mm, kc, ncl, STREAM_SMEM_LIMIT)
+        inst += [(4096, 8192, mm, big(4096, 8192, mm, 32, 8), 32, 8, 4, 8) for mm in (8, 32)]  # 64 CTAs, 1/SM
+        inst += [(8192, 4096, 16, big(8192, 4096, 16, 32, 8), 32, 8, 8, 8)]  # unpooler, 64 CTAs, 1/SM
     return inst
 
 
@@ -801,8 +805,8 @@ def _profile_stream(weights: dict, state: dict) -> None:
         key = _stream_key(layer, t[0], t)
         if key not in state:
             state[key] = _pack_stream(weights[layer][: t[0]], *t[4:])
-    cases = [("qkv_gate", 2304, 1), ("qkv_gate", 2304, 8), ("qkv_gate", 2304, 32), ("pooler", 4096, 8),
-             ("unpooler", 1024, 1)]
+    cases = [("qkv_gate", 2304, 1), ("qkv_gate", 2304, 8), ("qkv_gate", 2304, 16), ("qkv_gate", 2304, 32),
+             ("pooler", 4096, 8), ("pooler", 4096, 32), ("unpooler", 8192, 16), ("unpooler", 1024, 1)]
     for layer, n, m in cases:
         k = weights[layer].shape[1]
         x = torch.randn(m, k, generator=gen, device="cuda").to(torch.bfloat16)
@@ -826,7 +830,7 @@ def _profile_stream(weights: dict, state: dict) -> None:
             late = int(((tl[:, 0] - t0) > 1000).sum())
             sms = len(set(tl[:, 7].long().tolist()))
             print(f"[sprof]   S{t[3]} KC{t[4]} NCW{t[5]} MT{t[6]} NCL{t[7]}: {us:.1f} us, err {err:.1e}, late CTAs {late}, "
-                  f"SMs {sms}/{t[7] * 8} | start {q(0)} x {q(1)} firstW {q(2)} lastW {q(3)} parked {q(4)} "
+                  f"SMs {sms}/{t[7] * 8} | start {q(0)} firstW {q(2)} lastW {q(3)} parked {q(4)} "
                   f"reduced {q(5)} prod {q(6)}", flush=True)
 
 POOLER_N, POOLER_K = 4096, 8192
