@@ -30,10 +30,10 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_nvfp4_la
 
 from nvfp4 import dequantize
 
-PROFILE = True  # diagnostics in prepare(); must be False in anything submitted
+PROFILE = False  # diagnostics in prepare(); must be False in anything submitted
 # custom config per bs (scored shapes); other bs use _pick_cfg. Fallback when the custom path
 # is unavailable: SGLang Marlin, with block_size_m=16 at bs >= 128 (check 1 sweep).
-ROUTE = {1: 95, 8: 95, 16: 95, 32: 95, 128: 95, 256: 95}
+ROUTE = {1: 111, 8: 111, 16: 111, 32: 111, 128: 111, 256: 111}
 BASE_BSM = {128: 16, 256: 16}
 
 
@@ -886,7 +886,7 @@ def prepare(weights):
 def _pick_cfg(m):
     if m in ROUTE:
         return ROUTE[m]
-    return 95 if m <= CFG_MAX_M[95] else "base"
+    return 111 if m <= CFG_MAX_M[111] else "base"
 
 
 def kernel_fn(data, state):
@@ -1789,10 +1789,7 @@ std::vector<int64_t> wg_attrs_t() {
 // id, NT, CW, PK, DBG, AM (0 RS wgmma, 1 SS wgmma, 2 mma.sync), MW (m16 tiles/warp, mma.sync), SPLIT (accumulators), RING,
 // CT (1: weights packed in contiguous CW*64*MW-row tiles, one bulk copy per stage)
 #define WG_CFGS(X)                      \
-  X(95, 16, 4, 1, 0, 2, 2, 1, 0, 0)     \
-  X(111, 16, 4, 1, 0, 2, 2, 1, 0, 1)    \
-  X(112, 16, 4, 1, 0, 2, 2, 1, 1, 1)    \
-  X(114, 16, 4, 1, 4, 2, 2, 1, 0, 1)
+  X(111, 16, 4, 1, 0, 2, 2, 1, 0, 1)
 
 void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
             torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start, torch::Tensor wsp,
@@ -1852,9 +1849,9 @@ void moe_xperm(torch::Tensor x, torch::Tensor y);
 std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg);
 """
 
-WG_CFGS = {95: (16, 1, 4, 2, 0), 111: (16, 1, 4, 2, 0), 112: (16, 1, 4, 2, 1)}   # id -> (NT, PK, CW, AM, RING)
-WG_CT = {111: 512, 112: 512, 114: 512}   # cfg -> contiguous tile rows (packing variant)   # cfg id -> (NT, PK); match C++ WG_CFGS
-WG_DBG = {114: (16, 1, 4, 2, 0)}   # timing-only variants (wrong output by design), never validated or routed
+WG_CFGS = {111: (16, 1, 4, 2, 0)}   # id -> (NT, PK, CW, AM, RING)
+WG_CT = {111: 512}   # cfg -> contiguous tile rows (packing variant)   # cfg id -> (NT, PK); match C++ WG_CFGS
+WG_DBG = {}   # timing-only variants (wrong output by design), never validated or routed
 
 
 def _wg_max_m(nt, cw, am, ring=0):
@@ -1878,7 +1875,7 @@ def _pack_pk(wb, sf, tile=128):
 def _wg_prepare(weights, start, count):
     dev = weights["w13"].device
     out = {}
-    packers = [(1, _pack_pk)] + [(("ct", t), lambda a, b, t=t: _pack_pk(a, b, t)) for t in sorted(set(WG_CT.values()))]
+    packers = [(("ct", t), lambda a, b, t=t: _pack_pk(a, b, t)) for t in sorted(set(WG_CT.values()))]
     for pk, fn in packers:
         w13 = torch.empty((count, 8192 * 2048 * 9 // 8), dtype=torch.uint8, device=dev)
         w2 = torch.empty((count, 4096 * 2048 * 9 // 8), dtype=torch.uint8, device=dev)
