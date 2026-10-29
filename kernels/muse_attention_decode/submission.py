@@ -46,6 +46,7 @@ class Inputs(TypedDict):
 
 
 PROFILE = False         # import-time sweep (diagnostics only; off in anything submitted)
+TUNE_DIAG = True        # print per-route timings at import (diagnostic only; never affects routing)
 SELFTEST = True         # validate custom paths at import on synthetic inputs
 RMS_EPS = 1e-5
 FP8 = torch.float8_e4m3fn
@@ -367,28 +368,62 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
   for (int t = 0; t < NST - 1; t++) load_ent(t);
   cp_commit();
 
-  // ---- queries (and, on the last rank, the new keys/values): rmsnorm (+RoPE), FP8 ----
   const bool do_new = (rank == CL - 1);
   for (int i = tid; i < 2 * QROWS * HD / 16; i += NTH) reinterpret_cast<uint4*>(q_s)[i] = make_uint4(0, 0, 0, 0);
   if (do_new)
     for (int i = tid; i < 2 * 16 * ROWB / 16; i += NTH) reinterpret_cast<uint4*>(newk)[i] = make_uint4(0, 0, 0, 0);
+  cp_wait<0>();
   __syncthreads();
+  // start the K/V gather first; the query prep below overlaps its latency
+  for (int t = 0; t < NST - 1; t++) { issue(t); load_ent(t + NST - 1); cp_commit(); }
+
+  // ---- queries (and, on the last rank, the new keys/values): rmsnorm (+RoPE), FP8 ----
+  // all global loads of a warp's rows are issued together (one latency instead of one per row)
   {
+    constexpr int NIT = (R + 4 * L + NTH / 32 - 1) / (NTH / 32);
     const float kinv = 1.f / p.k_scale[0], vinv = 1.f / p.v_scale[0];
+    const float ifq = p.inv_freq[lane];
     const int nrows = R + (do_new ? 4 * L : 0);
-    for (int r = warp; r < nrows; r += NTH / 32) {
+    __nv_bfloat162 xin[NIT];
+    long long cl[NIT];
+#pragma unroll
+    for (int i = 0; i < NIT; i++) {
+      const int r = warp + i * (NTH / 32);
+      cl[i] = 0;
+      if (r < nrows) {
+        int j, kind, hl;
+        if (r < R) { j = jbase + r / 16; hl = r % 16; kind = 0; }
+        else { const int rr = r - R; j = rr / 4; hl = (rr % 4) & 1; kind = 1 + ((rr % 4) >> 1); }
+        const long long t = (long long)b * L + j;
+        int col;
+        if (kind == 0) col = (pair * 16 + hl) * HD;
+        else if (kind == 1) col = (p.hq + pair * 2 + hl) * HD;
+        else col = (p.hq + p.hkv + pair * 2 + hl) * HD;
+        xin[i] = __ldg(reinterpret_cast<const __nv_bfloat162*>(p.qkv + t * p.qkv_stride + col + 2 * lane));
+        if (kind > 0 && rg == 0) cl[i] = (long long)p.cache_loc[t];
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < NIT; i++) {
+      const int r = warp + i * (NTH / 32);
+      if (r >= nrows) continue;
       int j, kind, hl;
       if (r < R) { j = jbase + r / 16; hl = r % 16; kind = 0; }
       else { const int rr = r - R; j = rr / 4; hl = (rr % 4) & 1; kind = 1 + ((rr % 4) >> 1); }
-      const long long t = (long long)b * L + j;
-      const __nv_bfloat16* src = p.qkv + t * p.qkv_stride;
-      int col;
-      if (kind == 0) col = (pair * 16 + hl) * HD;
-      else if (kind == 1) col = (p.hq + pair * 2 + hl) * HD;
-      else col = (p.hq + p.hkv + pair * 2 + hl) * HD;
-      const __nv_bfloat162 xv = *reinterpret_cast<const __nv_bfloat162*>(src + col + 2 * lane);
-      float x0 = __bfloat162float(xv.x), x1 = __bfloat162float(xv.y);
-      if (kind < 2) norm_rope(x0, x1, lane, p.rope != 0, (float)(seq + j), p.inv_freq);
+      float x0 = __bfloat162float(xin[i].x), x1 = __bfloat162float(xin[i].y);
+      if (kind < 2) {
+        float ss = x0 * x0 + x1 * x1;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        const float inv = rsqrtf(ss * (1.f / 64.f) + 1e-5f);
+        x0 *= inv; x1 *= inv;
+        if (p.rope) {
+          float sn, cs;
+          sincosf((float)(seq + j) * ifq, &sn, &cs);
+          const float y0 = x0 * cs - x1 * sn, y1 = x0 * sn + x1 * cs;
+          x0 = y0; x1 = y1;
+        }
+      }
       if (kind == 0) {
         const int kvh = hl >> 3, idx = (j - jbase) * 8 + (hl & 7);
         uint8_t* d = q_s + (kvh * QROWS + idx) * HD + 2 * lane;
@@ -400,17 +435,13 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
         uint8_t* d = (kind == 1 ? newk : newv) + swz(j, byte >> 4) + (byte & 15);
         d[0] = e0; d[1] = e1;
         if (rg == 0) {
-          uint8_t* cache = (kind == 1 ? p.kc : p.vc) + p.cache_loc[t] * rowbytes + (pair * 2 + hl) * HD + 2 * lane;
+          uint8_t* cache = (kind == 1 ? p.kc : p.vc) + cl[i] * rowbytes + (pair * 2 + hl) * HD + 2 * lane;
           *reinterpret_cast<uint16_t*>(cache) = (uint16_t)e0 | ((uint16_t)e1 << 8);
         }
       }
     }
   }
-
-  cp_wait<0>();
   __syncthreads();
-  // data for tiles 0..NST-2; each group also carries page entries NST-1 tiles ahead
-  for (int t = 0; t < NST - 1; t++) { issue(t); load_ent(t + NST - 1); cp_commit(); }
 
   // per-warp setup
   const int mt = warp % NMT, kg = warp / NMT;
@@ -483,49 +514,56 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
       }
     }
   }
+  // gate prefetch (independent of the partials) before the cluster barrier
+  constexpr int RPR = R / CL;
+  const int rl = tid >> 4, dl = tid & 15;
+  const int r_c = rank * RPR + rl;
+  const int j_c = jbase + r_c / 16, head_c = pair * 16 + r_c % 16;
+  const long long t_c = (long long)b * L + j_c;
+  uint2 graw = make_uint2(0, 0);
+  if (rl < RPR)
+    graw = __ldg(reinterpret_cast<const uint2*>(p.qkv + t_c * p.qkv_stride + (long long)(p.hq + 2 * p.hkv) * HD + head_c * HD + dl * 4));
+  const float vsc = p.v_scale[0];
   cluster.sync();
   // ---- cluster combine (DSMEM) + rmsnorm * sigmoid(gate) ----
-  {
-    constexpr int RPR = R / CL;
-    const int rl = tid >> 4, dl = tid & 15;
-    if (rl < RPR) {
-      const int r = rank * RPR + rl;
-      float M = -INFINITY;
-      for (int src = 0; src < CL * KG; src++) {
-        const float* rp = cluster.map_shared_rank(part, src / KG) + ((src % KG) * R + r) * PSTRIDE;
-        M = fmaxf(M, rp[0]);
-      }
-      float lsum = 0.f;
-      float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
-      for (int src = 0; src < CL * KG; src++) {
-        const float* rp = cluster.map_shared_rank(part, src / KG) + ((src % KG) * R + r) * PSTRIDE;
-        const float w = exp2f(rp[0] - M);
-        lsum += w * rp[1];
-        const float4 v = *reinterpret_cast<const float4*>(rp + 4 + dl * 4);
-        o.x += w * v.x; o.y += w * v.y; o.z += w * v.z; o.w += w * v.w;
-      }
-      const float il = p.v_scale[0] / lsum;
-      o.x *= il; o.y *= il; o.z *= il; o.w *= il;
-      float ss = o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w;
+  if (rl < RPR) {
+    constexpr int NSRC = CL * KG;
+    float mv[NSRC], lv[NSRC];
+    float4 ov[NSRC];
 #pragma unroll
-      for (int off = 8; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
-      const float inv = rsqrtf(ss * (1.f / 64.f) + 1e-5f);
-      const int j = jbase + r / 16, qhl = r % 16;
-      const long long t = (long long)b * L + j;
-      const int head = pair * 16 + qhl;
-      const __nv_bfloat16* gp = p.qkv + t * p.qkv_stride + (long long)(p.hq + 2 * p.hkv) * HD + head * HD + dl * 4;
-      const uint2 graw = *reinterpret_cast<const uint2*>(gp);
-      const __nv_bfloat162 g01 = *reinterpret_cast<const __nv_bfloat162*>(&graw.x);
-      const __nv_bfloat162 g23 = *reinterpret_cast<const __nv_bfloat162*>(&graw.y);
-      const float y0 = o.x * inv / (1.f + __expf(-__bfloat162float(g01.x)));
-      const float y1 = o.y * inv / (1.f + __expf(-__bfloat162float(g01.y)));
-      const float y2 = o.z * inv / (1.f + __expf(-__bfloat162float(g23.x)));
-      const float y3 = o.w * inv / (1.f + __expf(-__bfloat162float(g23.y)));
-      __nv_bfloat162 w01 = __floats2bfloat162_rn(y0, y1), w23 = __floats2bfloat162_rn(y2, y3);
-      uint2 wr;
-      wr.x = *reinterpret_cast<uint32_t*>(&w01); wr.y = *reinterpret_cast<uint32_t*>(&w23);
-      *reinterpret_cast<uint2*>(p.out + t * (long long)p.hq * HD + head * HD + dl * 4) = wr;
+    for (int src = 0; src < NSRC; src++) {
+      const float* rp = cluster.map_shared_rank(part, src / KG) + ((src % KG) * R + r_c) * PSTRIDE;
+      const float2 ml = *reinterpret_cast<const float2*>(rp);
+      mv[src] = ml.x; lv[src] = ml.y;
+      ov[src] = *reinterpret_cast<const float4*>(rp + 4 + dl * 4);
     }
+    float M = -INFINITY;
+#pragma unroll
+    for (int src = 0; src < NSRC; src++) M = fmaxf(M, mv[src]);
+    float lsum = 0.f;
+    float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int src = 0; src < NSRC; src++) {
+      const float w = exp2f(mv[src] - M);
+      lsum += w * lv[src];
+      o.x += w * ov[src].x; o.y += w * ov[src].y; o.z += w * ov[src].z; o.w += w * ov[src].w;
+    }
+    const float il = vsc / lsum;
+    o.x *= il; o.y *= il; o.z *= il; o.w *= il;
+    float ss = o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w;
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    const float inv = rsqrtf(ss * (1.f / 64.f) + 1e-5f);
+    const __nv_bfloat162 g01 = *reinterpret_cast<const __nv_bfloat162*>(&graw.x);
+    const __nv_bfloat162 g23 = *reinterpret_cast<const __nv_bfloat162*>(&graw.y);
+    const float y0 = o.x * inv / (1.f + __expf(-__bfloat162float(g01.x)));
+    const float y1 = o.y * inv / (1.f + __expf(-__bfloat162float(g01.y)));
+    const float y2 = o.z * inv / (1.f + __expf(-__bfloat162float(g23.x)));
+    const float y3 = o.w * inv / (1.f + __expf(-__bfloat162float(g23.y)));
+    __nv_bfloat162 w01 = __floats2bfloat162_rn(y0, y1), w23 = __floats2bfloat162_rn(y2, y3);
+    uint2 wr;
+    wr.x = *reinterpret_cast<uint32_t*>(&w01); wr.y = *reinterpret_cast<uint32_t*>(&w23);
+    *reinterpret_cast<uint2*>(p.out + t_c * (long long)p.hq * HD + head_c * HD + dl * 4) = wr;
   }
   cluster.sync();
 }
@@ -752,10 +790,10 @@ _OK = {(r, c): False for r in CUSTOM for c in ("s", "f")}
 _BEST = {
     ("s", 1, 1): "clpad", ("f", 1, 1): "fa3pre",
     ("s", 1, 16): "cluster", ("f", 1, 16): "fa3pre",
-    ("s", 1, 32): "fa3pre", ("f", 1, 32): "fa3pre",
+    ("s", 1, 32): "cluster", ("f", 1, 32): "fa3pre",
     ("s", 8, 1): "clrg4", ("f", 8, 1): "fa3pre",
-    ("s", 8, 16): "fa3pre", ("f", 8, 16): "fa3pre",
-    ("s", 8, 32): "fa3pre", ("f", 8, 32): "fa3pre",
+    ("s", 8, 16): "cluster", ("f", 8, 16): "fa3pre",
+    ("s", 8, 32): "cluster", ("f", 8, 32): "fa3pre",
 }
 _TUNED = {}  # PROFILE-only diagnostics; never read by _route
 
@@ -1189,8 +1227,9 @@ if torch.cuda.is_available():
             _selftest()
             print("[route] fixed table:", {k: (v if v == "base" or _OK[(v, k[0])] else "fallback")
                                            for k, v in _BEST.items()}, flush=True)
-        if PROFILE:
+        if _MOD is not None and SELFTEST and (PROFILE or TUNE_DIAG):
             _autotune()
+        if PROFILE:
             _sweep()
     except Exception as _e:  # noqa: BLE001
         print("[import] EXC", repr(_e)[:1000], flush=True)
