@@ -1,5 +1,6 @@
 # okc: problem=muse_bf16_proj
-"""Dense projections. Router at m<=32: one skinny split-K kernel on hi/lo weights with a cluster (DSMEM) reduce
+"""Dense projections. qkv_gate / o / pooler / unpooler at m<=32: a warp-specialized TMA-ring stream kernel (v12).
+Router at m<=32: one skinny split-K kernel on hi/lo weights with a cluster (DSMEM) reduce
 (CUDA via load_inline). Pooler at m<=16: a Triton streaming GEMM (swap-AB, no split-K); above, cuBLAS on [K, N]."""
 
 import json
@@ -376,6 +377,334 @@ def _validate_graph(fn, w_ref: torch.Tensor, ms: tuple, k: int, tol: float, prob
         print(f"[{what}] m={m}: 5 graph replays, max rel err {worst[0]:.1e}, probe {worst[1]:.1e}", flush=True)
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Stream kernel (v12): warp-specialized weight streaming for m <= 32, out[m, N] = x[m, K] @ W[N, K]^T, one launch.
+# - One CTA per SM, 288 threads: warp 0 is the producer, warps 1-8 are consumers.
+# - Work unit = 128 W rows x 64 K (16 KB). prepare() repacks W in unit order (tile-major, then K) and, inside a
+#   unit, in mma.sync A-fragment order, so a CTA's units are one contiguous span and a lane's A fragment is one
+#   16 B shared-memory load.
+# - Stream-K: CTA c gets units [c*U/G, (c+1)*U/G). The producer bulk-copies (TMA, cp.async.bulk) each W unit plus
+#   the matching 64-column slice of every x row into an S-stage mbarrier ring.
+# - Consumer warp w owns rows 16w..16w+15 of the tile: per unit 4 x (LDS.128 A, ldmatrix B, mma.sync m16n8k16).
+# - A tile's units span several CTAs. Each writes its fp32 partial to a per-(CTA, first/last) slot, and the
+#   last-arriving CTA (per-(tile, warp) counter) sums the slots in CTA order, so results are deterministic.
+#   Counters reset themselves, so the kernel replays in a CUDA graph.
+# ---------------------------------------------------------------------------------------------------------------
+STREAM_CUDA = r"""
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cstdint>
+
+namespace stream {
+constexpr int BN = 128, KC = 64, UB = BN * KC * 2, NCW = 8, NTH = 32 * (NCW + 1), XP = KC * 2 + 16;
+#define SDEVI __device__ __forceinline__
+
+SDEVI uint32_t su32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
+SDEVI void mbar_init(uint32_t a, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(a), "r"(c) : "memory"); }
+SDEVI void mbar_expect_tx(uint32_t a, uint32_t tx) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" :: "r"(a), "r"(tx) : "memory");
+}
+SDEVI void mbar_arrive(uint32_t a) { asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(a) : "memory"); }
+SDEVI bool mbar_try(uint32_t a, uint32_t par) {
+  uint32_t ok;
+  asm volatile("{\n.reg .pred p;\nmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
+               : "=r"(ok) : "r"(a), "r"(par) : "memory");
+  return ok != 0;
+}
+SDEVI void mbar_wait(uint32_t a, uint32_t par) { while (!mbar_try(a, par)) {} }
+SDEVI void bulk_g2s(uint32_t dst, const void* src, uint32_t bytes, uint32_t mbar, uint64_t pol) {
+  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n"
+               :: "r"(dst), "l"(src), "r"(bytes), "r"(mbar), "l"(pol) : "memory");
+}
+SDEVI void ldsm4(uint32_t addr, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr) : "memory");
+}
+SDEVI void ldsm2(uint32_t addr, uint32_t& r0, uint32_t& r1) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(addr) : "memory");
+}
+SDEVI void mma16816(float (&c)[4], const uint4& a, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+}
+SDEVI int ustart(int c, int U, int G) { return static_cast<int>(static_cast<long long>(c) * U / G); }
+SDEVI int owner(int u, int U, int G) { return static_cast<int>((static_cast<long long>(u + 1) * G - 1) / U); }
+
+// acc[nt][2h+e] = (W row g + 8h, token nt*8 + 2*tq + e) of the warp's m16 x n8 tiles.
+template <int NT>
+SDEVI void store_out(const float (&acc)[NT][4], __nv_bfloat16* out, int N, int m, int row0, int lane) {
+  const int g = lane >> 2, tq = lane & 3;
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int tok = nt * 8 + 2 * tq + e;
+        if (tok < m) out[static_cast<size_t>(tok) * N + row0 + g + 8 * h] = __float2bfloat16(acc[nt][2 * h + e]);
+      }
+}
+
+template <int K, int MAXM, int S>
+__global__ void __launch_bounds__(NTH, 1)
+stream_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w, __nv_bfloat16* __restrict__ out,
+              float* __restrict__ ws, int* __restrict__ cnt, int m, int N) {
+  constexpr int KU = K / KC, NT = MAXM / 8, XS = MAXM * XP;
+  extern __shared__ __align__(128) uint8_t smem[];
+  uint8_t* sw = smem;
+  uint8_t* sx = smem + S * UB;
+  uint64_t* full = reinterpret_cast<uint64_t*>(sx + S * XS);
+  uint64_t* empty = full + S;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int G = gridDim.x, c = blockIdx.x, U = (N / BN) * KU;
+  const int u0 = ustart(c, U, G), u1 = ustart(c + 1, U, G);
+  if (tid == 0) {
+    for (int s = 0; s < S; ++s) { mbar_init(su32(full + s), 1); mbar_init(su32(empty + s), NCW); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  if (u0 >= u1) return;
+
+  if (warp == 0) {
+    // ---------------- producer: one W unit + m x-row slices per stage ----------------
+    uint64_t pw, px;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pw));
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(px));
+    int slot = 0;
+    uint32_t ph = 0;
+    for (int u = u0; u < u1; ++u) {
+      const int kq = u % KU;
+      if (lane == 0) {
+        mbar_wait(su32(empty + slot), ph ^ 1);
+        mbar_expect_tx(su32(full + slot), UB + m * KC * 2);
+        bulk_g2s(su32(sw + slot * UB), w + static_cast<size_t>(u) * UB, UB, su32(full + slot), pw);
+      }
+      __syncwarp();
+      if (lane < m)
+        bulk_g2s(su32(sx + slot * XS + lane * XP), x + static_cast<size_t>(lane) * K + kq * KC, KC * 2,
+                 su32(full + slot), px);
+      if (++slot == S) { slot = 0; ph ^= 1; }
+    }
+    return;
+  }
+
+  // ---------------- consumers ----------------
+  const int cw = warp - 1;
+  float acc[NT][4];
+#pragma unroll
+  for (int nt = 0; nt < NT; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
+  const int first_tile = u0 / KU;
+
+  auto flush = [&](int t, int s0, int s1) {
+    const int row0 = t * BN + cw * 16;
+    if (s0 == t * KU && s1 == (t + 1) * KU) { store_out<NT>(acc, out, N, m, row0, lane); return; }
+    const int j = (t == first_tile) ? 0 : 1;
+    float4* mine = reinterpret_cast<float4*>(ws) + static_cast<size_t>(((c * 2 + j) * NCW + cw) * NT) * 32 + lane;
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) mine[nt * 32] = make_float4(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]);
+    __threadfence();
+    __syncwarp();
+    int old = 0;
+    if (lane == 0) old = atomicAdd(cnt + t * NCW + cw, 1);
+    old = __shfl_sync(0xffffffffu, old, 0);
+    const int clo = owner(t * KU, U, G), chi = owner((t + 1) * KU - 1, U, G);
+    if (old != chi - clo) return;
+    __threadfence();
+    float sum[NT][4];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) sum[nt][0] = sum[nt][1] = sum[nt][2] = sum[nt][3] = 0.f;
+    for (int cc = clo; cc <= chi; ++cc) {
+      const int jj = (ustart(cc, U, G) / KU == t) ? 0 : 1;
+      const float4* p = reinterpret_cast<const float4*>(ws) + static_cast<size_t>(((cc * 2 + jj) * NCW + cw) * NT) * 32 + lane;
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) {
+        const float4 v = __ldcg(p + nt * 32);
+        sum[nt][0] += v.x; sum[nt][1] += v.y; sum[nt][2] += v.z; sum[nt][3] += v.w;
+      }
+    }
+    store_out<NT>(sum, out, N, m, row0, lane);
+    if (lane == 0) cnt[t * NCW + cw] = 0;
+  };
+
+  // ldmatrix row addresses: x4 = two n8 token groups x two k8 halves; x2 = one group.
+  const uint32_t xoff = NT >= 2 ? (((lane >> 4) * 8 + (lane & 7)) * XP + ((lane >> 3) & 1) * 16)
+                                : ((lane & 7) * XP + ((lane >> 3) & 1) * 16);
+  const uint32_t sx0 = su32(sx) + xoff;
+  const uint8_t* swl = sw + cw * 2048 + lane * 16;
+  int slot = 0;
+  uint32_t ph = 0;
+  int tile = first_tile, seg0 = u0;
+  for (int u = u0; u < u1; ++u) {
+    const int t = u / KU;
+    if (t != tile) {
+      flush(tile, seg0, u);
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
+      tile = t;
+      seg0 = u;
+    }
+    mbar_wait(su32(full + slot), ph);
+    uint4 a[4];
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) a[ks] = *reinterpret_cast<const uint4*>(swl + slot * UB + ks * 512);
+    const uint32_t xb = sx0 + slot * XS;
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      if constexpr (NT == 1) {
+        uint32_t b0, b1;
+        ldsm2(xb + ks * 32, b0, b1);
+        mma16816(acc[0], a[ks], b0, b1);
+      } else {
+#pragma unroll
+        for (int jg = 0; jg < NT / 2; ++jg) {
+          uint32_t r0, r1, r2, r3;
+          ldsm4(xb + jg * 16 * XP + ks * 32, r0, r1, r2, r3);
+          mma16816(acc[2 * jg], a[ks], r0, r1);
+          mma16816(acc[2 * jg + 1], a[ks], r2, r3);
+        }
+      }
+    }
+    __syncwarp();
+    if (lane == 0) mbar_arrive(su32(empty + slot));
+    if (++slot == S) { slot = 0; ph ^= 1; }
+  }
+  flush(tile, seg0, u1);
+}
+
+template <int K, int MAXM, int S>
+constexpr size_t smem_bytes() { return static_cast<size_t>(S) * UB + static_cast<size_t>(S) * MAXM * XP + 2 * S * 8; }
+
+template <int K, int MAXM, int S>
+void launch_t(const void* x, const void* w, void* out, float* ws, int* cnt, int m, int N, int G, cudaStream_t st) {
+  constexpr size_t smem = smem_bytes<K, MAXM, S>();
+  static bool init = false;
+  if (!init) {
+    cudaFuncSetAttribute(stream_kernel<K, MAXM, S>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+    init = true;
+  }
+  stream_kernel<K, MAXM, S><<<G, NTH, smem, st>>>(static_cast<const __nv_bfloat16*>(x), static_cast<const uint8_t*>(w),
+                                                 static_cast<__nv_bfloat16*>(out), ws, cnt, m, N);
+}
+
+template <int K, int MAXM, int S>
+void attrs_t(int* regs, int* local) {
+  cudaFuncAttributes a;
+  cudaFuncGetAttributes(&a, stream_kernel<K, MAXM, S>);
+  *regs = a.numRegs;
+  *local = static_cast<int>(a.localSizeBytes);
+}
+}  // namespace stream
+
+#define STREAM_DISPATCH(FN, ...)                                                    \
+  switch (K * 100 + maxm) {                                                         \
+    case 819208: stream::FN<8192, 8, 12>(__VA_ARGS__); break;                       \
+    case 819216: stream::FN<8192, 16, 12>(__VA_ARGS__); break;                      \
+    case 819232: stream::FN<8192, 32, 10>(__VA_ARGS__); break;                      \
+    case 409608: stream::FN<4096, 8, 12>(__VA_ARGS__); break;                       \
+    case 409616: stream::FN<4096, 16, 12>(__VA_ARGS__); break;                      \
+    case 409632: stream::FN<4096, 32, 10>(__VA_ARGS__); break;                      \
+    case 102408: stream::FN<1024, 8, 12>(__VA_ARGS__); break;                       \
+    case 102416: stream::FN<1024, 16, 12>(__VA_ARGS__); break;                      \
+    case 102432: stream::FN<1024, 32, 10>(__VA_ARGS__); break;                      \
+    default: return false;                                                          \
+  }                                                                                 \
+  return true;
+
+bool launch_stream(int K, int maxm, const void* x, const void* w, void* out, float* ws, int* cnt, int m, int N, int G,
+                   cudaStream_t st) {
+  STREAM_DISPATCH(launch_t, x, w, out, ws, cnt, m, N, G, st)
+}
+
+bool stream_attrs_impl(int K, int maxm, int* regs, int* local) { STREAM_DISPATCH(attrs_t, regs, local) }
+"""
+
+STREAM_CPP = r"""
+#include <ATen/cuda/CUDAContext.h>
+
+bool launch_stream(int K, int maxm, const void* x, const void* w, void* out, float* ws, int* cnt, int m, int N, int G,
+                   cudaStream_t st);
+bool stream_attrs_impl(int K, int maxm, int* regs, int* local);
+
+torch::Tensor stream_gemm(torch::Tensor x, torch::Tensor w, torch::Tensor ws, torch::Tensor cnt, int64_t n,
+                          int64_t maxm, int64_t grid) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.is_contiguous() && x.dim() == 2);
+  TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= maxm && n % 128 == 0);
+  auto out = torch::empty({x.size(0), n}, x.options());
+  const bool ok = launch_stream(static_cast<int>(x.size(1)), static_cast<int>(maxm), x.data_ptr(), w.data_ptr(),
+                                out.data_ptr(), ws.data_ptr<float>(), cnt.data_ptr<int>(), static_cast<int>(x.size(0)),
+                                static_cast<int>(n), static_cast<int>(grid), at::cuda::getCurrentCUDAStream());
+  TORCH_CHECK(ok, "stream_gemm: no instance for this K / maxm");
+  return out;
+}
+
+std::vector<int64_t> stream_attrs(int64_t k, int64_t maxm) {
+  int regs = -1, local = -1;
+  stream_attrs_impl(static_cast<int>(k), static_cast<int>(maxm), &regs, &local);
+  return {regs, local};
+}
+"""
+
+# Layer -> largest m routed to the stream kernel (0 = never). The unpooler's m <= 8 slice (N = 1024) uses the
+# first 8 tiles of the same packed weights.
+STREAM_MAX_M = {"qkv_gate": 32, "o": 32, "pooler": 32, "unpooler": 32}
+STREAM_LAYERS = ("qkv_gate", "o", "pooler", "unpooler")
+
+
+def _build_stream_module():
+    t0 = time.perf_counter()
+    mod = cpp_extension.load_inline(
+        name="muse_stream_v12", cpp_sources=STREAM_CPP, cuda_sources=STREAM_CUDA,
+        functions=["stream_gemm", "stream_attrs"], extra_cflags=["-O3"],
+        extra_cuda_cflags=["-O3", "-std=c++20", "-gencode=arch=compute_90a,code=sm_90a"], verbose=False)
+    print(f"[stream] load_inline build {time.perf_counter() - t0:.1f} s", flush=True)
+    return mod
+
+
+def _pack_stream(w: torch.Tensor) -> torch.Tensor:
+    """BF16 W [N, K] -> bytes in [tile][k-unit][warp][k16 step][lane][8 bf16] order: a lane's 8 values are its
+    mma.sync m16n8k16 A fragment (row g / g+8, k 2tq..2tq+1 / +8). Same bits, different order (lossless)."""
+    n, k = w.shape
+    v = w.contiguous().view(n // 128, 8, 2, 8, k // 64, 4, 2, 4, 2)  # tile, warp, hi, g, unit, ks, khalf, tq, pair
+    return v.permute(0, 4, 1, 5, 3, 7, 6, 2, 8).contiguous().view(-1).view(torch.uint8)
+
+
+def _stream_maxm(m: int) -> int:
+    return 8 if m <= 8 else (16 if m <= 16 else 32)
+
+
+def _stream(x: torch.Tensor, state: dict, layer: str, n: int) -> torch.Tensor:
+    if x.data_ptr() % 16:  # bulk copies need 16 B-aligned rows (a shape/metadata check, not a value check)
+        x = x.clone()
+    return state["stream_mod"].stream_gemm(x, state["stream_" + layer], state["stream_ws"], state["stream_cnt"], n,
+                                           _stream_maxm(x.shape[0]), state["stream_grid"])
+
+
+def _prepare_stream(weights: dict, state: dict) -> None:
+    mod = _build_stream_module()
+    state["stream_mod"] = mod
+    grid = torch.cuda.get_device_properties(0).multi_processor_count
+    state["stream_grid"] = grid
+    state["stream_ws"] = torch.empty(grid * 2 * 8 * 4 * 32 * 4, device="cuda")  # [cta][first/last][warp][nt][lane][4]
+    state["stream_cnt"] = torch.zeros(8192 // 128 * 8, dtype=torch.int32, device="cuda")
+    for k in (8192, 4096, 1024):
+        for maxm in (8, 16, 32):
+            regs, local = mod.stream_attrs(k, maxm)
+            print(f"[stream] K={k} maxm={maxm}: {regs} regs, {local} B local", flush=True)
+    for layer in STREAM_LAYERS:
+        if not STREAM_MAX_M.get(layer):
+            continue
+        w = weights[layer]
+        state["stream_" + layer] = _pack_stream(w)
+        n, k = w.shape
+        ms = tuple(m for m in (1, 5, 8, 9, 16, 17, 32) if m <= STREAM_MAX_M[layer])
+        _validate_graph(lambda x, layer=layer, n=n: _stream(x, state, layer, n), w, ms, k, tol=5e-3, probe_tol=1e-3,
+                        what=f"stream {layer}")
+        if layer == "unpooler":
+            _validate_graph(lambda x: _stream(x, state, "unpooler", 1024), w[:1024], (1, 5, 8), k, tol=5e-3,
+                            probe_tol=1e-3, what="stream unpooler slice")
+
+
 POOLER_N, POOLER_K = 4096, 8192
 # Pooler at m <= POOLER_TRITON_MAX_M runs on the Triton kernel; above it cuBLAS. At m=32 the best
 # swept Triton config only ties cuBLAS (x is re-read by every CTA); check ebaff27a21214977.
@@ -678,6 +1007,9 @@ def prepare(weights: Weights) -> dict:
     state["unpool_slice_ws"] = _skinny_workspace(SKINNY_CONFIGS["unpool_slice"])
     _validate_graph(lambda x: _unpool_slice_skinny(x, state), unpool_slice, (1, 5, 8),
                     SKINNY_CONFIGS["unpool_slice"]["k"], tol=5e-3, probe_tol=1e-3, what="unpool slice skinny")
+    t0 = time.perf_counter()
+    _prepare_stream(weights, state)
+    print(f"[stream] build + pack + validate {time.perf_counter() - t0:.1f} s", flush=True)
     # cuBLAS on a [K, N] copy is 1.0-1.7 us faster than on [N, K] for the pooler at every m (bb5939a16508415b).
     state["pooler_kn"] = weights["pooler"].t().contiguous()
     t0 = time.perf_counter()
@@ -708,6 +1040,8 @@ def kernel_fn(data: Inputs, state: dict) -> torch.Tensor:
         n = data["config"]["n"]
         acc = torch.mm(x, state["router_hi_lo"], out_dtype=torch.float32)
         return acc[:, :n] + acc[:, n:]
+    if x.shape[0] <= STREAM_MAX_M.get(layer, 0):
+        return _stream(x, state, layer, data["config"]["n"])
     if layer == "pooler":
         if x.shape[0] <= POOLER_TRITON_MAX_M:
             return _pooler_triton(x, state["pooler"])
