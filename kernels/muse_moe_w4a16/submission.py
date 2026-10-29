@@ -30,10 +30,10 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_nvfp4_la
 
 from nvfp4 import dequantize
 
-PROFILE = True  # diagnostics in prepare(); must be False in anything submitted
+PROFILE = False  # diagnostics in prepare(); must be False in anything submitted
 # custom config per bs (scored shapes); other bs use _pick_cfg. Fallback when the custom path
 # is unavailable: SGLang Marlin, with block_size_m=16 at bs >= 128 (check 1 sweep).
-ROUTE = {1: 10, 8: 10, 16: 10, 32: 95, 128: 95, 256: 95}
+ROUTE = {1: 95, 8: 95, 16: 95, 32: 95, 128: 95, 256: 95}
 BASE_BSM = {128: 16, 256: 16}
 
 
@@ -886,8 +886,6 @@ def prepare(weights):
 def _pick_cfg(m):
     if m in ROUTE:
         return ROUTE[m]
-    if m <= 32:
-        return 10
     return 95 if m <= CFG_MAX_M[95] else "base"
 
 
@@ -1784,12 +1782,7 @@ std::vector<int64_t> wg_attrs_t() {
 
 // id, NT, CW, PK, DBG, AM (0 RS wgmma, 1 SS wgmma, 2 mma.sync), MW (m16 tiles/warp, mma.sync), SPLIT (accumulators), RING
 #define WG_CFGS(X)                   \
-  X(95, 16, 4, 1, 0, 2, 2, 1, 0)     \
-  X(101, 16, 4, 1, 0, 2, 2, 1, 1)    \
-  X(102, 16, 4, 1, 0, 2, 2, 1, 2)    \
-  X(103, 16, 2, 1, 0, 2, 4, 1, 1)    \
-  X(105, 32, 4, 1, 0, 2, 2, 1, 1)    \
-  X(104, 16, 4, 1, 4, 2, 2, 1, 1)
+  X(95, 16, 4, 1, 0, 2, 2, 1, 0)
 
 void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
             torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start, torch::Tensor wsp,
@@ -1849,8 +1842,8 @@ void moe_xperm(torch::Tensor x, torch::Tensor y);
 std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg);
 """
 
-WG_CFGS = {95: (16, 1, 4, 2, 0), 101: (16, 1, 4, 2, 1), 102: (16, 1, 4, 2, 2), 103: (16, 1, 2, 2, 1), 105: (32, 1, 4, 2, 1)}   # id -> (NT, PK, CW, AM, RING)   # cfg id -> (NT, PK); match C++ WG_CFGS
-WG_DBG = {104: (16, 1, 4, 2, 1)}   # timing-only variants (wrong output by design), never validated or routed
+WG_CFGS = {95: (16, 1, 4, 2, 0)}   # id -> (NT, PK, CW, AM, RING)   # cfg id -> (NT, PK); match C++ WG_CFGS
+WG_DBG = {}   # timing-only variants (wrong output by design), never validated or routed
 
 
 def _wg_max_m(nt, cw, am, ring=0):
