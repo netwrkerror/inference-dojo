@@ -30,7 +30,7 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_nvfp4_la
 
 from nvfp4 import dequantize
 
-PROFILE = False  # diagnostics in prepare(); must be False in anything submitted
+PROFILE = True  # diagnostics in prepare(); must be False in anything submitted
 # custom config per bs (scored shapes); other bs use _pick_cfg. Fallback when the custom path
 # is unavailable: SGLang Marlin, with block_size_m=16 at bs >= 128 (check 1 sweep).
 ROUTE = {1: 95, 8: 95, 16: 95, 32: 95, 128: 95, 256: 95}
@@ -1273,7 +1273,7 @@ __global__ void __launch_bounds__(256) xperm_kernel(const uint32_t* __restrict__
 // gathers), then CW consumer warpgroups of 64 weight rows each. Work item = (expert, token chunk, CW*64-row tile);
 // stream-K: the items' W stages (units) are split evenly over the grid; split items are summed by their last segment.
 // PK: K-permuted packing (one scale pair per lane per k64). DBG (timing only): 3 = no HBM weight traffic.
-template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING>
+template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT>
 __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   constexpr int NTH = 128 + CW * 128;
   constexpr int ROWS = CW * 64 * MW;          // MW m16 tiles per consumer warp (MW > 1 only for mma.sync)
@@ -1289,6 +1289,7 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   constexpr int NCW = CW * 4;                 // consumer warps
   constexpr int NA = NT / 2;
   constexpr int XKB = WC::XKB;
+  static_assert(!CT || AM == 2, "CT layout only wired for the mma.sync path");
   static_assert(KBS >= 1 && KBS % XKB == 0 && (AM == 2 || MW == 1) && (AM != 2 || PK), "bad wg config");
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sw = smem;
@@ -1404,10 +1405,14 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
             mbar_arrive(su32(wfull + slot));
           } else {
             mbar_expect_tx(su32(wfull + slot), WST);
+            if (CT) {   // CT: ROWS-row tile packed contiguously per k64 -> one WST-byte copy per stage
+              bulk_g2s_ef(su32(sw + slot * WST), src + (size_t)s * WST, WST, su32(wfull + slot), pol);
+            } else {
 #pragma unroll
-            for (int b = 0; b < NSUB; ++b)
-              bulk_g2s_ef(su32(sw + slot * WST + b * SUBB), src + (size_t)b * (64 * 4608) + s * SUBB, SUBB,
-                          su32(wfull + slot), pol);
+              for (int b = 0; b < NSUB; ++b)
+                bulk_g2s_ef(su32(sw + slot * WST + b * SUBB), src + (size_t)b * (64 * 4608) + s * SUBB, SUBB,
+                            su32(wfull + slot), pol);
+            }
           }
           if (++slot == SW) { slot = 0; ph ^= 1; }
         }
@@ -1487,7 +1492,8 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
 #pragma unroll
           for (int m = 0; m < MW; ++m) {
             const int mi = wq * MW + m;
-            const uint8_t* blk = sw + wslot * WST + (mi >> 3) * SUBB + kk * 4608 + (mi & 7) * 576;
+            const uint8_t* blk = CT ? sw + wslot * WST + kk * (NSUB * 4608) + mi * 576
+                                    : sw + wslot * WST + (mi >> 3) * SUBB + kk * 4608 + (mi & 7) * 576;
             qn[m] = *reinterpret_cast<const uint4*>(blk + lane * 16);
             sn[m] = *reinterpret_cast<const uint16_t*>(blk + 512 + lane * 2);
           }
@@ -1754,9 +1760,9 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   }
 }
 
-template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING>
+template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT>
 void wg_launch(const P& p, cudaStream_t st) {
-  auto kern = wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING>;
+  auto kern = wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING, CT>;
   const size_t smem = (size_t)WCfg<NT, CW, AM, RING>::FIXED + (size_t)p.M * 8 * 4 + (size_t)32 * ((p.M + 31) / 32) * 4;
   TORCH_CHECK(smem <= 232448, "moe_wg: smem too large for M=", p.M);
   constexpr int TPE = (MODE == 1 ? 8192 : 4096) / (CW * 64 * MW);
@@ -1772,17 +1778,21 @@ void wg_launch(const P& p, cudaStream_t st) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING>
+template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT>
 std::vector<int64_t> wg_attrs_t() {
   cudaFuncAttributes a;
-  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING>));
+  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING, CT>));
   return {(int64_t)a.numRegs, (int64_t)a.localSizeBytes};
 }
 }  // namespace wg
 
-// id, NT, CW, PK, DBG, AM (0 RS wgmma, 1 SS wgmma, 2 mma.sync), MW (m16 tiles/warp, mma.sync), SPLIT (accumulators), RING
-#define WG_CFGS(X)                   \
-  X(95, 16, 4, 1, 0, 2, 2, 1, 0)
+// id, NT, CW, PK, DBG, AM (0 RS wgmma, 1 SS wgmma, 2 mma.sync), MW (m16 tiles/warp, mma.sync), SPLIT (accumulators), RING,
+// CT (1: weights packed in contiguous CW*64*MW-row tiles, one bulk copy per stage)
+#define WG_CFGS(X)                      \
+  X(95, 16, 4, 1, 0, 2, 2, 1, 0, 0)     \
+  X(111, 16, 4, 1, 0, 2, 2, 1, 0, 1)    \
+  X(112, 16, 4, 1, 0, 2, 2, 1, 1, 1)    \
+  X(114, 16, 4, 1, 4, 2, 2, 1, 0, 1)
 
 void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
             torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start, torch::Tensor wsp,
@@ -1842,8 +1852,9 @@ void moe_xperm(torch::Tensor x, torch::Tensor y);
 std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg);
 """
 
-WG_CFGS = {95: (16, 1, 4, 2, 0)}   # id -> (NT, PK, CW, AM, RING)   # cfg id -> (NT, PK); match C++ WG_CFGS
-WG_DBG = {}   # timing-only variants (wrong output by design), never validated or routed
+WG_CFGS = {95: (16, 1, 4, 2, 0), 111: (16, 1, 4, 2, 0), 112: (16, 1, 4, 2, 1)}   # id -> (NT, PK, CW, AM, RING)
+WG_CT = {111: 512, 112: 512, 114: 512}   # cfg -> contiguous tile rows (packing variant)   # cfg id -> (NT, PK); match C++ WG_CFGS
+WG_DBG = {114: (16, 1, 4, 2, 0)}   # timing-only variants (wrong output by design), never validated or routed
 
 
 def _wg_max_m(nt, cw, am, ring=0):
@@ -1853,7 +1864,7 @@ def _wg_max_m(nt, cw, am, ring=0):
     return max(m for m in range(1, 2049) if fixed + m * 32 + 128 * ((m + 31) // 32) <= 232448)
 
 
-def _pack_pk(wb, sf):
+def _pack_pk(wb, sf, tile=128):
     """K-permuted NVFP4 repack (v2 _pack_codes/_pack_scales bit layout, lossless) in the bulk-copy block order
     [N/128][K/64][8 m16][512 B codes + 64 B scales]: lane (g,t) holds one 16-K scale group per 64-K chunk."""
     n, k2 = wb.shape
@@ -1861,13 +1872,14 @@ def _pack_pk(wb, sf):
     codes = _pack_codes(wb).view(torch.uint8).view(n // 16, k // 64, 512)
     scales = _pack_scales(sf).view(n // 16, k // 64, 64)
     blk = torch.cat((codes, scales), dim=-1)
-    return blk.view(n // 128, 8, k // 64, 576).permute(0, 2, 1, 3).contiguous()
+    return blk.view(n // tile, tile // 16, k // 64, 576).permute(0, 2, 1, 3).contiguous()
 
 
 def _wg_prepare(weights, start, count):
     dev = weights["w13"].device
     out = {}
-    for pk, fn in ((0, _pack_nat), (1, _pack_pk)):
+    packers = [(1, _pack_pk)] + [(("ct", t), lambda a, b, t=t: _pack_pk(a, b, t)) for t in sorted(set(WG_CT.values()))]
+    for pk, fn in packers:
         w13 = torch.empty((count, 8192 * 2048 * 9 // 8), dtype=torch.uint8, device=dev)
         w2 = torch.empty((count, 4096 * 2048 * 9 // 8), dtype=torch.uint8, device=dev)
         for j in range(count):
@@ -1885,7 +1897,7 @@ def _wg_fn(data, state, cfg, stop=3):
     ext = state["ext"]
     cb = state["custom"][0]
     pk = (WG_CFGS.get(cfg) or WG_DBG[cfg])[1]
-    wb = state["wg"][pk]
+    wb = state["wg"][("ct", WG_CT[cfg]) if cfg in WG_CT else pk]
     wsp, cnt = state["wg"]["wsp"], state["wg"]["cnt"]
     x = data["hidden_states"]
     if not x.is_contiguous():
