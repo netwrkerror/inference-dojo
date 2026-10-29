@@ -46,7 +46,6 @@ class Inputs(TypedDict):
 
 
 PROFILE = False         # import-time sweep (diagnostics only; off in anything submitted)
-PROBE = True            # import-time gather-bandwidth probe (diagnostic only; never affects routing)
 TUNE_DIAG = False       # print per-route timings at import (diagnostic only; never affects routing)
 SELFTEST = True         # validate custom paths at import on synthetic inputs
 RMS_EPS = 1e-5
@@ -687,90 +686,6 @@ void fa3_post(torch::Tensor o, torch::Tensor qkv, torch::Tensor out, int64_t hq,
       qkv.size(-1), (int)((hq + 2 * hkv) * HD), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), (int)hq);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-
-// ---- PROBE: page-size-1 K/V gather bandwidth vs blocks/SM and pipeline depth (diagnostic only) ----
-constexpr int PB_TK = 32;                       // keys per stage
-constexpr int PB_STAGE = 2 * PB_TK * 128;       // K + V, 128 B rows -> 8 KB
-template <int NS>
-__global__ void __launch_bounds__(256, 8) probe_gather_kernel(const uint8_t* kc, const uint8_t* vc, const int* pt,
-                                                               int maxp, int ctx, int ntot, unsigned* sink) {
-  extern __shared__ __align__(128) uint8_t sm[];
-  int* ent = reinterpret_cast<int*>(sm + NS * PB_STAGE);   // [2*NS][PB_TK]
-  const int tid = threadIdx.x, key = tid >> 3, part = tid & 7;
-  const int tpb = (ctx + PB_TK - 1) / PB_TK;
-  const int per = (ntot + gridDim.x - 1) / gridDim.x;
-  const int t0 = blockIdx.x * per, n = max(0, min(ntot, t0 + per) - t0);
-  auto load_ent = [&](int i) {
-    if (i < n && tid < PB_TK) {
-      const int tile = t0 + i, b = tile / tpb, pos = (tile % tpb) * PB_TK + tid;
-      const bool v = pos < ctx;
-      cp_async4(smem_u32(ent + (i % (2 * NS)) * PB_TK + tid), pt + (long long)b * maxp + (v ? pos : 0), v ? 4 : 0);
-    }
-  };
-  auto issue = [&](int i) {
-    if (i >= n) return;
-    const int tile = t0 + i, pos = (tile % tpb) * PB_TK + key;
-    const bool v = pos < ctx;
-    const long long row = v ? (long long)ent[(i % (2 * NS)) * PB_TK + key] : 0;
-    uint8_t* st = sm + (i % NS) * PB_STAGE;
-    cp_async16(smem_u32(st + key * 128 + part * 16), kc + row * 128 + part * 16, v ? 16 : 0);
-    cp_async16(smem_u32(st + PB_TK * 128 + key * 128 + part * 16), vc + row * 128 + part * 16, v ? 16 : 0);
-  };
-  for (int i = 0; i < NS - 1; i++) load_ent(i);
-  cp_commit();
-  cp_wait<0>();
-  __syncthreads();
-  for (int i = 0; i < NS - 1; i++) { issue(i); load_ent(i + NS - 1); cp_commit(); }
-  unsigned acc = 0;
-  for (int i = 0; i < n; i++) {
-    cp_wait<NS - 2>();
-    __syncthreads();
-    issue(i + NS - 1);
-    load_ent(i + 2 * NS - 2);
-    cp_commit();
-    const uint8_t* st = sm + (i % NS) * PB_STAGE;
-    const uint4 a = *reinterpret_cast<const uint4*>(st + key * 128 + part * 16);
-    const uint4 c = *reinterpret_cast<const uint4*>(st + PB_TK * 128 + key * 128 + part * 16);
-    acc += a.x ^ a.y ^ a.z ^ a.w ^ c.x ^ c.y ^ c.z ^ c.w;
-  }
-  cp_wait<0>();
-  if (acc == 0x9e3779b9u) sink[0] = acc;
-}
-
-template <int NS>
-static int probe_launch(const uint8_t* kc, const uint8_t* vc, const int* pt, int maxp, int ctx, int B, int bps,
-                        unsigned* sink, cudaStream_t stream) {
-  const int need = NS * PB_STAGE + 2 * NS * PB_TK * 4;
-  int smem = (228 * 1024) / (bps + 1) + 1024;     // just too big for bps+1 blocks per SM
-  if (smem < need) smem = need;
-  if (smem > (228 * 1024) / bps - 1024) return -1; // infeasible
-  C10_CUDA_CHECK(cudaFuncSetAttribute(probe_gather_kernel<NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-  int occ = 0;
-  C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, probe_gather_kernel<NS>, 256, smem));
-  const int ntot = B * ((ctx + PB_TK - 1) / PB_TK);
-  probe_gather_kernel<NS><<<132 * bps, 256, smem, stream>>>(kc, vc, pt, maxp, ctx, ntot, sink);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return occ;
-}
-
-int64_t probe_gather(torch::Tensor kc, torch::Tensor vc, torch::Tensor pt, int64_t ctx, int64_t bps, int64_t ns,
-                     torch::Tensor sink) {
-  const uint8_t* k = reinterpret_cast<const uint8_t*>(kc.data_ptr());
-  const uint8_t* v = reinterpret_cast<const uint8_t*>(vc.data_ptr());
-  const int* p = pt.data_ptr<int>();
-  const int maxp = (int)pt.size(1), B = (int)pt.size(0);
-  unsigned* sk = reinterpret_cast<unsigned*>(sink.data_ptr());
-  cudaStream_t st = at::cuda::getCurrentCUDAStream();
-  switch (ns) {
-    case 2: return probe_launch<2>(k, v, p, maxp, (int)ctx, B, (int)bps, sk, st);
-    case 3: return probe_launch<3>(k, v, p, maxp, (int)ctx, B, (int)bps, sk, st);
-    case 4: return probe_launch<4>(k, v, p, maxp, (int)ctx, B, (int)bps, sk, st);
-    case 6: return probe_launch<6>(k, v, p, maxp, (int)ctx, B, (int)bps, sk, st);
-    case 8: return probe_launch<8>(k, v, p, maxp, (int)ctx, B, (int)bps, sk, st);
-    case 12: return probe_launch<12>(k, v, p, maxp, (int)ctx, B, (int)bps, sk, st);
-  }
-  return -2;
-}
 """
 
 CPP_SRC = r"""
@@ -783,8 +698,6 @@ void fa3_pre(torch::Tensor qkv, torch::Tensor seq_lens, int64_t L, torch::Tensor
              torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale, torch::Tensor inv_freq,
              torch::Tensor q_out, int64_t hq, int64_t hkv, int64_t rope);
 void fa3_post(torch::Tensor o, torch::Tensor qkv, torch::Tensor out, int64_t hq, int64_t hkv);
-int64_t probe_gather(torch::Tensor kc, torch::Tensor vc, torch::Tensor pt, int64_t ctx, int64_t bps, int64_t ns,
-                     torch::Tensor sink);
 """
 
 _MOD = None
@@ -798,7 +711,7 @@ def _build():
         t0 = time.perf_counter()
         _MOD = load_inline(
             name="attn_decode_v2", cpp_sources=CPP_SRC, cuda_sources=CUDA_SRC,
-            functions=["attn_cluster", "fa3_pre", "fa3_post", "probe_gather"],
+            functions=["attn_cluster", "fa3_pre", "fa3_post"],
             extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "-std=c++20",
                                "--expt-relaxed-constexpr"],
             verbose=False)
@@ -1191,37 +1104,6 @@ def _time_graph(fn, reps=15):
     return ts[len(ts) // 2]
 
 
-def _probe():
-    """PROBE-only: page-size-1 random 128 B-row K/V gather bandwidth vs blocks/SM and pipeline depth."""
-    t0 = time.perf_counter()
-    ctx = 80000
-    nrow = 32 * ctx
-    g = torch.Generator(device="cuda").manual_seed(3)
-    kc = torch.randint(0, 255, (nrow, 128), dtype=torch.uint8, device="cuda", generator=g)
-    vc = torch.randint(0, 255, (nrow, 128), dtype=torch.uint8, device="cuda", generator=g)
-    sink = torch.zeros(4, dtype=torch.int32, device="cuda")
-    for B in (16, 32):
-        pt = torch.randperm(nrow, device="cuda", generator=g)[:B * ctx].to(torch.int32).view(B, ctx).contiguous()
-        gb = B * ctx * 256
-        for bps in (1, 2, 3, 4, 6, 8):
-            row = []
-            for ns in (2, 3, 4, 6, 8, 12):
-                try:
-                    occ = _MOD.probe_gather(kc, vc, pt, ctx, bps, ns, sink)
-                    if occ < 0:
-                        continue
-                    us = _time_graph(lambda: _MOD.probe_gather(kc, vc, pt, ctx, bps, ns, sink))
-                    infl = bps * (ns - 1) * 8
-                    row.append(f"ns{ns}:{gb / us / 1e6:.2f}TB/s({us:.0f}us,occ{occ},{infl}KB/SM)")
-                except Exception as e:  # noqa: BLE001
-                    row.append(f"ns{ns}:EXC {repr(e)[:120]}")
-            print(f"[probe] B{B} bps{bps} " + " ".join(row), flush=True)
-        pt = None
-    kc = vc = None
-    torch.cuda.empty_cache()
-    print(f"[probe] done in {time.perf_counter() - t0:.1f}s", flush=True)
-
-
 def _fa3_only(d, num_splits=0, pack_gqa=None, use_meta=True):
     cfg = d["config"]
     B, L, hq = cfg["batch"], cfg["q_len"], cfg["num_q_heads"]
@@ -1349,8 +1231,6 @@ if torch.cuda.is_available():
             _autotune()
         if PROFILE:
             _sweep()
-        if _MOD is not None and PROBE:
-            _probe()
     except Exception as _e:  # noqa: BLE001
         print("[import] EXC", repr(_e)[:1000], flush=True)
     print(f"[import] total {time.perf_counter() - _T0:.1f}s", flush=True)
