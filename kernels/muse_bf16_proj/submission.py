@@ -675,43 +675,39 @@ std::vector<int64_t> stream_attrs(int64_t inst) {
 }
 """
 
-# Per weight shape (N, K): stage width KC, consumer warps NCW, m16 tiles per warp MT, clusters NCL
-# (N/NCL rows per cluster = NCW*MT*16; grid = 8*NCL CTAs). NCW <= 9 keeps 2 CTAs/SM within the register file.
-STREAM_SHAPES = {
-    (2304, 8192): (64, 9, 1, 16),   # qkv_gate: 144 rows x 1024 K per CTA, 18 KB stages
-    (4096, 8192): (64, 8, 2, 16),   # pooler: 256 x 1024, 32 KB stages
-    (8192, 4096): (32, 8, 4, 16),   # unpooler: 512 x 512, 32 KB stages
-    (8192, 1024): (32, 8, 4, 16),   # o: 512 x 128, 32 KB stages
-    (1024, 4096): (64, 4, 1, 16),   # unpooler slice (m <= 8): 64 x 512, 8 KB stages
-}
 STREAM_MAX_STAGES = 8
-STREAM_SMEM_LIMIT = 232448  # 227 KB opt-in per block
+STREAM_SMEM_LIMIT = 232448  # 227 KB opt-in per block (1 CTA/SM)
 # <= 113 KB per CTA lets two CTAs share an SM, so all 16 eight-CTA clusters are co-resident (at 1 CTA/SM only 15
 # fit: the GPCs leave 12 SMs a cluster can't use; check 69be39f003404150).
-STREAM_SMEM_BUDGET = 115_000
-# Layer -> largest m routed to the stream kernel (0 = never).
-STREAM_MAX_M = {"qkv_gate": 32, "unpooler": 8}
-STREAM_LAYERS = ("qkv_gate", "o", "pooler", "unpooler")
-STREAM_PROFILE = True  # diagnostics in prepare(): timings + per-CTA timelines. False in anything submitted.
-STREAM_PROFILE_STAGES = (3, 6)  # extra ring depths built for qkv at MAXM 8 when profiling
+STREAM_SMEM_2PER_SM = 115_000
+STREAM_K = {"qkv_gate": 8192, "o": 1024, "pooler": 8192, "unpooler": 4096}
+# Fixed route table: (layer, N) -> (largest m routed, (KC stage width, NCW consumer warps, MT m16 tiles per warp,
+# NCL clusters, smem budget)). N/NCL rows per cluster = NCW*MT*16; grid = 8*NCL CTAs; K/8 columns per CTA.
+STREAM_ROUTES = {
+    ("qkv_gate", 2304): (16, (64, 9, 1, 16, STREAM_SMEM_2PER_SM)),  # 144 rows x 1024 K per CTA, 128 CTAs
+    ("pooler", 4096): (32, (32, 8, 4, 8, STREAM_SMEM_LIMIT)),       # 512 x 1024, 64 CTAs (1/SM): 4.8 TB/s
+    ("unpooler", 1024): (8, (64, 4, 1, 16, STREAM_SMEM_2PER_SM)),   # m <= 8 slice: 64 x 512, 128 CTAs
+}
+STREAM_PROFILE = False  # diagnostics in prepare(): timings + per-CTA timelines. False in anything submitted.
+STREAM_PROFILE_EXTRA = []  # extra (layer, N, MAXM, cfg) instances timed when profiling
 
 
-def _stream_stages(n: int, k: int, maxm: int, kc: int, ncl: int, budget: int = None) -> int:
+def _stream_stages(n: int, k: int, maxm: int, kc: int, ncl: int, budget: int) -> int:
     sb, ns, xsb = (n // ncl) * kc * 2, k // 8 // kc, maxm * (kc * 2 + 16)
-    return min(ns, STREAM_MAX_STAGES, ((budget or STREAM_SMEM_BUDGET) - 256) // (sb + xsb))
+    return min(ns, STREAM_MAX_STAGES, (budget - 256) // (sb + xsb))
+
+
+def _stream_inst(n: int, k: int, maxm: int, cfg: tuple) -> tuple:
+    kc, ncw, mt, ncl, budget = cfg
+    return (n, k, maxm, _stream_stages(n, k, maxm, kc, ncl, budget), kc, ncw, mt, ncl)
 
 
 def _stream_instances() -> list:
-    """(N, K, MAXM, S, KC, NCW, MT, NCL); the first entry per (N, K, MAXM) is the production one."""
-    inst = []
-    for (n, k), (kc, ncw, mt, ncl) in STREAM_SHAPES.items():
-        for mm in ((8,) if n == 1024 else (8, 16, 32)):
-            inst.append((n, k, mm, _stream_stages(n, k, mm, kc, ncl), kc, ncw, mt, ncl))
+    """Kernel instances (N, K, MAXM, S, KC, NCW, MT, NCL): every routed (layer, N, m bucket), then profile extras."""
+    inst = [_stream_inst(n, STREAM_K[layer], mm, cfg) for (layer, n), (max_m, cfg) in STREAM_ROUTES.items()
+            for mm in (8, 16, 32) if mm <= _stream_maxm(max_m)]
     if STREAM_PROFILE:
-        inst += [(2304, 8192, 8, s, 64, 9, 1, 16) for s in STREAM_PROFILE_STAGES]
-        big = lambda n, k, mm, kc, ncl: _stream_stages(n, k, mm, kc, ncl, STREAM_SMEM_LIMIT)
-        inst += [(4096, 8192, mm, big(4096, 8192, mm, 32, 8), 32, 8, 4, 8) for mm in (8, 32)]  # 64 CTAs, 1/SM
-        inst += [(8192, 4096, 16, big(8192, 4096, 16, 32, 8), 32, 8, 8, 8)]  # unpooler, 64 CTAs, 1/SM
+        inst += [_stream_inst(n, STREAM_K[layer], mm, cfg) for layer, n, mm, cfg in STREAM_PROFILE_EXTRA]
     return inst
 
 
@@ -742,19 +738,23 @@ def _stream_maxm(m: int) -> int:
     return 8 if m <= 8 else (16 if m <= 16 else 32)
 
 
-def _stream_key(layer: str, n: int, inst: tuple) -> str:
-    return ("stream_unpool_slice" if layer == "unpooler" and n == 1024 else "stream_" + layer) + str(inst[4:])
+def _stream_key(inst: tuple) -> str:
+    return "stream_w" + "_".join(map(str, inst[:2] + inst[4:]))
 
 
-def _stream(x: torch.Tensor, state: dict, layer: str, n: int, inst: int = -1, dbg: torch.Tensor = None) -> torch.Tensor:
+def _stream(x: torch.Tensor, state: dict, n: int, inst: int = -1, dbg: torch.Tensor = None) -> torch.Tensor:
     if x.data_ptr() % 16:  # cp.async needs 16 B-aligned rows (a metadata check, not a value check)
         x = x.clone()
     maxm = _stream_maxm(x.shape[0])
     if inst < 0:
         inst = state["stream_inst"][(n, x.shape[1], maxm)]
-    key = _stream_key(layer, n, state["stream_insts"][inst])
-    return state["stream_mod"].stream_gemm(x, state[key], n, maxm, inst,
+    return state["stream_mod"].stream_gemm(x, state[_stream_key(state["stream_insts"][inst])], n, maxm, inst,
                                            state["stream_nodbg"] if dbg is None else dbg)
+
+
+def _stream_routed(layer: str, n: int, m: int) -> bool:
+    route = STREAM_ROUTES.get((layer, n))
+    return route is not None and m <= route[0]
 
 
 def _prepare_stream(weights: dict, state: dict) -> None:
@@ -763,64 +763,45 @@ def _prepare_stream(weights: dict, state: dict) -> None:
     insts = _stream_instances()
     state["stream_insts"] = insts
     state["stream_inst"] = {}
+    names = {(STREAM_K[layer], n): layer for layer, n in STREAM_ROUTES}
+    names.update({(STREAM_K[layer], n): layer for layer, n, _, _ in STREAM_PROFILE_EXTRA})
+    state["stream_names"] = names
     for i, t in enumerate(insts):
-        state["stream_inst"].setdefault(t[:3], i)  # first entry = production config
+        state["stream_inst"].setdefault(t[:3], i)  # first entry = the routed config
         regs, local = mod.stream_attrs(i)
         print(f"[stream] inst {i} {t}: {regs} regs, {local} B local", flush=True)
+        if _stream_key(t) not in state:
+            state[_stream_key(t)] = _pack_stream(weights[names[(t[1], t[0])]][: t[0]], *t[4:])
     state["stream_nodbg"] = torch.empty(0, dtype=torch.int64, device="cuda")
-    for layer in STREAM_LAYERS:
-        if not STREAM_MAX_M.get(layer):
-            continue
-        w = weights[layer]
-        n, k = w.shape
-        for mm in (8, 16, 32):
-            t = insts[state["stream_inst"][(n, k, mm)]]
-            state.setdefault(_stream_key(layer, n, t), _pack_stream(w, *t[4:]))
-        ms = tuple(m for m in (1, 5, 8, 9, 16, 17, 32) if m <= STREAM_MAX_M[layer])
-        _validate_graph(lambda x, layer=layer, n=n: _stream(x, state, layer, n), w, ms, k, tol=5e-3, probe_tol=1e-3,
-                        what=f"stream {layer}")
-        if layer == "unpooler":
-            t = insts[state["stream_inst"][(1024, k, 8)]]
-            state[_stream_key(layer, 1024, t)] = _pack_stream(w[:1024], *t[4:])
-            _validate_graph(lambda x: _stream(x, state, "unpooler", 1024), w[:1024], (1, 5, 8), k, tol=5e-3,
-                            probe_tol=1e-3, what="stream unpooler slice")
+    bucket_ms = {8: (1, 5, 8), 16: (9, 16), 32: (17, 32)}
+    for (layer, n), (max_m, _) in STREAM_ROUTES.items():
+        ms = tuple(m for mm in (8, 16, 32) for m in bucket_ms[mm] if m <= max_m)
+        _validate_graph(lambda x, n=n: _stream(x, state, n), weights[layer][:n], ms, STREAM_K[layer], tol=5e-3,
+                        probe_tol=1e-3, what=f"stream {layer} n={n}")
     if STREAM_PROFILE:
         _profile_stream(weights, state)
 
 
 def _profile_stream(weights: dict, state: dict) -> None:
-    """Diagnostics only (STREAM_PROFILE): cluster capacity, cold-L2 event times of each stream config vs cuBLAS,
-    plus a per-CTA timeline (globaltimer, us from the earliest CTA start)."""
-    mod = state["stream_mod"]
-    for smem, thr in ((200_000, 320), (100_000, 320), (60_000, 160)):
-        caps = {c: mod.cluster_capacity(c, thr, smem) for c in (1, 2, 4, 8)}
-        print(f"[sprof] max active clusters at {smem} B smem, {thr} thr: {caps}", flush=True)
+    """Diagnostics only (STREAM_PROFILE): cold-L2 event times of each stream instance vs cuBLAS, plus a per-CTA
+    timeline (globaltimer, us from the earliest CTA start)."""
     flush = torch.empty(128 * 2**20 // 4, device="cuda")
     gen = torch.Generator(device="cuda").manual_seed(7)
     insts = state["stream_insts"]
-    names = {(2304, 8192): "qkv_gate", (4096, 8192): "pooler", (8192, 4096): "unpooler", (8192, 1024): "o",
-             (1024, 4096): "unpooler"}
-    for t in insts:  # pack the profile-only configs
-        layer = names[t[:2]]
-        key = _stream_key(layer, t[0], t)
-        if key not in state:
-            state[key] = _pack_stream(weights[layer][: t[0]], *t[4:])
-    cases = [("qkv_gate", 2304, 1), ("qkv_gate", 2304, 8), ("qkv_gate", 2304, 16), ("qkv_gate", 2304, 32),
-             ("pooler", 4096, 8), ("pooler", 4096, 32), ("unpooler", 8192, 16), ("unpooler", 1024, 1)]
-    for layer, n, m in cases:
-        k = weights[layer].shape[1]
+    cases = sorted({(t[0], t[1], m) for t in insts for m in (1, 8, 16, 32) if _stream_maxm(m) == t[2]})
+    for n, k, m in cases:
+        w = weights[state["stream_names"][(k, n)]][:n]
         x = torch.randn(m, k, generator=gen, device="cuda").to(torch.bfloat16)
-        w = weights[layer][:n]
         ref = x.double() @ w.double().T
-        print(f"[sprof] {layer} n={n} m={m}: cublas {_time_cold_us(lambda: x @ w.T, flush):.1f}", flush=True)
+        print(f"[sprof] n={n} k={k} m={m}: cublas {_time_cold_us(lambda: x @ w.T, flush):.1f}", flush=True)
         for i, t in enumerate(insts):
             if t[:3] != (n, k, _stream_maxm(m)):
                 continue
-            us = _time_cold_us(lambda i=i: _stream(x, state, layer, n, i), flush)
+            us = _time_cold_us(lambda i=i: _stream(x, state, n, i), flush)
             dbg = torch.zeros(t[7] * 8, 8, dtype=torch.int64, device="cuda")
             flush.sum()
             torch.cuda._sleep(200_000)
-            out = _stream(x, state, layer, n, i, dbg)
+            out = _stream(x, state, n, i, dbg)
             torch.cuda.synchronize()
             err = float((out.double() - ref).norm() / ref.norm())
             tl = dbg.double().cpu()
@@ -829,7 +810,7 @@ def _profile_stream(weights: dict, state: dict) -> None:
                 torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64))).tolist())
             late = int(((tl[:, 0] - t0) > 1000).sum())
             sms = len(set(tl[:, 7].long().tolist()))
-            print(f"[sprof]   S{t[3]} KC{t[4]} NCW{t[5]} MT{t[6]} NCL{t[7]}: {us:.1f} us, err {err:.1e}, late CTAs {late}, "
+            print(f"[sprof]   S{t[3]} KC{t[4]} NCW{t[5]} MT{t[6]} NCL{t[7]}: {us:.1f} us, err {err:.1e}, late {late}, "
                   f"SMs {sms}/{t[7] * 8} | start {q(0)} firstW {q(2)} lastW {q(3)} parked {q(4)} "
                   f"reduced {q(5)} prod {q(6)}", flush=True)
 
@@ -1168,8 +1149,8 @@ def kernel_fn(data: Inputs, state: dict) -> torch.Tensor:
         n = data["config"]["n"]
         acc = torch.mm(x, state["router_hi_lo"], out_dtype=torch.float32)
         return acc[:, :n] + acc[:, n:]
-    if x.shape[0] <= STREAM_MAX_M.get(layer, 0):
-        return _stream(x, state, layer, data["config"]["n"])
+    if _stream_routed(layer, data["config"]["n"], x.shape[0]):
+        return _stream(x, state, data["config"]["n"])
     if layer == "pooler":
         if x.shape[0] <= POOLER_TRITON_MAX_M:
             return _pooler_triton(x, state["pooler"])
