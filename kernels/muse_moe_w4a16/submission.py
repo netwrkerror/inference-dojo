@@ -30,7 +30,7 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_nvfp4_la
 
 from nvfp4 import dequantize
 
-PROFILE = False  # diagnostics in prepare(); must be False in anything submitted
+PROFILE = True  # diagnostics in prepare(); must be False in anything submitted
 # custom config per bs (scored shapes); other bs use _pick_cfg. Fallback when the custom path
 # is unavailable: SGLang Marlin, with block_size_m=16 at bs >= 128 (check 1 sweep).
 ROUTE = {1: 10, 8: 10, 16: 10, 32: 95, 128: 95, 256: 95}
@@ -1058,7 +1058,7 @@ def _sweep(weights, state):
         res = {"base": _time_graph(lambda d: _base_fn(d, state, bsm=BASE_BSM.get(bs)), data, flush)}
         if bs <= 32:
             res["c10"] = _time_graph(lambda d: _custom_fn(d, state, 10), data, flush)
-        if bs in (1, 32, 128, 256):
+        if True:
             for c in list(WG_CFGS):
                 if (c in WG_DBG or c in state["good"]) and bs <= CFG_MAX_M.get(c, 0):
                     res[f"g{c}"] = _time_graph(lambda d, c=c: _custom_fn(d, state, c, stop=1), data, flush)
@@ -1067,7 +1067,7 @@ def _sweep(weights, state):
             c = int(k[1:])
             res[f"c{c}"] = _time_graph(lambda d: _custom_fn(d, state, c), data, flush)
         if bs in (1, 32, 256):
-            for c in [c for c in WG_DBG if WG_CFGS.get(c) is None and False]:
+            for c in WG_DBG:
                 dbg = state["wg"]["wsp"][6 * 1024 * 1024: 6 * 1024 * 1024 + 20].view(torch.int64)
                 dbg.zero_()
                 _custom_fn(data, state, c, stop=1)
@@ -1243,12 +1243,13 @@ struct P {
   int local_start;
 };
 
-template <int NT, int CW, int AM> struct WCfg {
+template <int NT, int CW, int AM, int RING> struct WCfg {
   static constexpr int XKB = AM == 2 ? 1 : 2;            // k64 blocks per X stage
   static constexpr int XST = NT * 128 * XKB;
-  static constexpr int XR = AM == 1 ? 49152 : XRING;          // X ring bytes
+  // RING: 0 = 6 W stages + 96 KB X ring; 1 = 10 W stages + 24 KB X; 2 = 9 W stages + 32 KB X
+  static constexpr int XR = AM == 1 ? 49152 : (RING == 1 ? 24576 : RING == 2 ? 32768 : XRING);   // X ring bytes
   static constexpr int SX = XR / XST;
-  static constexpr int SWN = AM == 1 ? 5 : SW;                // W ring stages
+  static constexpr int SWN = AM == 1 ? 5 : (RING == 1 ? 10 : RING == 2 ? 9 : SW);              // W ring stages
   static constexpr int AB = AM == 1 ? CW * 2 * 8192 : 0;      // SS: per-WG double-buffered bf16 A tile (64 x 64)
   static constexpr int FIXED = SWN * WST + XR + AB + (2 * SWN + 2 * SX) * 8 + NMISC * 4;
 };
@@ -1274,7 +1275,7 @@ __global__ void __launch_bounds__(256) xperm_kernel(const uint32_t* __restrict__
 // gathers), then CW consumer warpgroups of 64 weight rows each. Work item = (expert, token chunk, CW*64-row tile);
 // stream-K: the items' W stages (units) are split evenly over the grid; split items are summed by their last segment.
 // PK: K-permuted packing (one scale pair per lane per k64). DBG (timing only): 3 = no HBM weight traffic.
-template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT>
+template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING>
 __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   constexpr int NTH = 128 + CW * 128;
   constexpr int ROWS = CW * 64 * MW;          // MW m16 tiles per consumer warp (MW > 1 only for mma.sync)
@@ -1283,7 +1284,7 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   constexpr int KBS = 4 / NSUB;               // k64 blocks per W stage (18 KB)
   constexpr int NWS = 64 / KBS;               // W stages (units) per item
   constexpr int SUBB = KBS * 4608;            // bytes per 128-row subtile per stage
-  using WC = WCfg<NT, CW, AM>;
+  using WC = WCfg<NT, CW, AM, RING>;
   constexpr int XST = WC::XST;
   constexpr int SX = WC::SX;
   constexpr int SW = WC::SWN;
@@ -1755,10 +1756,10 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   }
 }
 
-template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT>
+template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING>
 void wg_launch(const P& p, cudaStream_t st) {
-  auto kern = wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT>;
-  const size_t smem = (size_t)WCfg<NT, CW, AM>::FIXED + (size_t)p.M * 8 * 4 + (size_t)32 * ((p.M + 31) / 32) * 4;
+  auto kern = wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING>;
+  const size_t smem = (size_t)WCfg<NT, CW, AM, RING>::FIXED + (size_t)p.M * 8 * 4 + (size_t)32 * ((p.M + 31) / 32) * 4;
   TORCH_CHECK(smem <= 232448, "moe_wg: smem too large for M=", p.M);
   constexpr int TPE = (MODE == 1 ? 8192 : 4096) / (CW * 64 * MW);
   TORCH_CHECK((long long)(32 + (p.M * 8 + NT - 1) / NT) * TPE * CW <= p.ncnt, "moe_wg: counter buffer too small");
@@ -1773,17 +1774,22 @@ void wg_launch(const P& p, cudaStream_t st) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT>
+template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING>
 std::vector<int64_t> wg_attrs_t() {
   cudaFuncAttributes a;
-  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT>));
+  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING>));
   return {(int64_t)a.numRegs, (int64_t)a.localSizeBytes};
 }
 }  // namespace wg
 
-// id, NT, CW, PK, DBG, AM (0 RS wgmma, 1 SS wgmma, 2 mma.sync), MW (m16 tiles/warp, mma.sync), SPLIT (accumulators)
-#define WG_CFGS(X)                \
-  X(95, 16, 4, 1, 0, 2, 2, 1)
+// id, NT, CW, PK, DBG, AM (0 RS wgmma, 1 SS wgmma, 2 mma.sync), MW (m16 tiles/warp, mma.sync), SPLIT (accumulators), RING
+#define WG_CFGS(X)                   \
+  X(95, 16, 4, 1, 0, 2, 2, 1, 0)     \
+  X(101, 16, 4, 1, 0, 2, 2, 1, 1)    \
+  X(102, 16, 4, 1, 0, 2, 2, 1, 2)    \
+  X(103, 16, 2, 1, 0, 2, 4, 1, 1)    \
+  X(105, 32, 4, 1, 0, 2, 2, 1, 1)    \
+  X(104, 16, 4, 1, 4, 2, 2, 1, 1)
 
 void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
             torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start, torch::Tensor wsp,
@@ -1843,12 +1849,12 @@ void moe_xperm(torch::Tensor x, torch::Tensor y);
 std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg);
 """
 
-WG_CFGS = {95: (16, 1, 4, 2)}   # id -> (NT, PK, CW, AM)   # cfg id -> (NT, PK); match C++ WG_CFGS
-WG_DBG = {}   # timing-only variants (wrong output by design), never validated or routed
+WG_CFGS = {95: (16, 1, 4, 2, 0), 101: (16, 1, 4, 2, 1), 102: (16, 1, 4, 2, 2), 103: (16, 1, 2, 2, 1), 105: (32, 1, 4, 2, 1)}   # id -> (NT, PK, CW, AM, RING)   # cfg id -> (NT, PK); match C++ WG_CFGS
+WG_DBG = {104: (16, 1, 4, 2, 1)}   # timing-only variants (wrong output by design), never validated or routed
 
 
-def _wg_max_m(nt, cw, am):
-    xr, swn = (49152, 5) if am == 1 else (98304, 6)
+def _wg_max_m(nt, cw, am, ring=0):
+    xr, swn = (49152, 5) if am == 1 else {0: (98304, 6), 1: (24576, 10), 2: (32768, 9)}[ring]
     xst = nt * 128 * (1 if am == 2 else 2)
     fixed = swn * 18432 + xr + (cw * 2 * 8192 if am == 1 else 0) + (2 * swn + 2 * (xr // xst)) * 8 + 136 * 4
     return max(m for m in range(1, 2049) if fixed + m * 32 + 128 * ((m + 31) // 32) <= 232448)
@@ -1916,6 +1922,6 @@ def _wg_fn(data, state, cfg, stop=3):
     return out
 
 
-for _c, (_nt, _pk, _cw, _am) in list(WG_CFGS.items()) + list(WG_DBG.items()):
-    CFG_MAX_M[_c] = _wg_max_m(_nt, _cw, _am)
+for _c, (_nt, _pk, _cw, _am, _ring) in list(WG_CFGS.items()) + list(WG_DBG.items()):
+    CFG_MAX_M[_c] = _wg_max_m(_nt, _cw, _am, _ring)
 VAL_CFGS = [10] + list(WG_CFGS)
