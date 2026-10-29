@@ -436,23 +436,23 @@ SDEVI void mma16816(float (&c)[4], const uint4& a, uint32_t b0, uint32_t b1) {
 }
 SDEVI long long gtime() { long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
 
-template <int N, int K, int MAXM, int S, int KC, int NCW, int MT>
+template <int N, int K, int MAXM, int S, int KC, int NCW, int MT, int NCL>
 struct Cfg {
-  static constexpr int R = N / 16, KS = K / CL, NS = KS / KC, SB = R * KC * 2, NT = MAXM / 8, XP = KS * 2 + 16;
+  static constexpr int R = N / NCL, KS = K / CL, NS = KS / KC, SB = R * KC * 2, NT = MAXM / 8, XP = KS * 2 + 16;
   static constexpr int KSTEPS = KC / 16, NTH = 32 * (NCW + 1);
   static constexpr size_t SMEM = static_cast<size_t>(S) * SB + static_cast<size_t>(MAXM) * XP + (2 * S + 1) * 8;
-  static_assert(R == NCW * MT * 16 && KS % KC == 0 && KC % 16 == 0 && MAXM % 8 == 0);
+  static_assert(N % NCL == 0 && R == NCW * MT * 16 && KS % KC == 0 && KC % 16 == 0 && MAXM % 8 == 0);
   static_assert(R * MAXM * 4 <= S * SB, "partials must fit in the ring");
   static_assert((R * MAXM / 4) % CL == 0);
 };
 
 // dbg != nullptr records a per-CTA timeline (globaltimer ns): start, x ready, first W, last W, partial parked,
 // reduce done, producer done.
-template <int N, int K, int MAXM, int S, int KC, int NCW, int MT>
+template <int N, int K, int MAXM, int S, int KC, int NCW, int MT, int NCL>
 __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(32 * (NCW + 1), 1)
 cstream_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w, __nv_bfloat16* __restrict__ out,
                int m, long long* __restrict__ dbg) {
-  using C = Cfg<N, K, MAXM, S, KC, NCW, MT>;
+  using C = Cfg<N, K, MAXM, S, KC, NCW, MT, NCL>;
   constexpr int R = C::R, KS = C::KS, NS = C::NS, SB = C::SB, NT = C::NT, XP = C::XP, KSTEPS = C::KSTEPS;
   extern __shared__ __align__(128) uint8_t smem[];
   uint8_t* sw = smem;
@@ -470,7 +470,12 @@ cstream_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ 
   }
   __syncthreads();
   long long* tl = dbg ? dbg + blockIdx.x * 8 : nullptr;
-  if (tl && tid == 0) tl[0] = gtime();
+  if (tl && tid == 0) {
+    uint32_t smid;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+    tl[0] = gtime();
+    tl[7] = smid;
+  }
 
   if (warp == 0) {
     // ---------------- producer ----------------
@@ -581,27 +586,47 @@ cstream_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ 
   cluster.sync();  // keep this CTA's shared memory alive until every rank has read it
 }
 
-template <int N, int K, int MAXM, int S, int KC, int NCW, int MT>
+template <int N, int K, int MAXM, int S, int KC, int NCW, int MT, int NCL>
 void launch_t(const void* x, const void* w, void* out, int m, long long* dbg, cudaStream_t st) {
-  using C = Cfg<N, K, MAXM, S, KC, NCW, MT>;
+  using C = Cfg<N, K, MAXM, S, KC, NCW, MT, NCL>;
   static bool init = false;
   if (!init) {
-    cudaFuncSetAttribute(cstream_kernel<N, K, MAXM, S, KC, NCW, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    cudaFuncSetAttribute(cstream_kernel<N, K, MAXM, S, KC, NCW, MT, NCL>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(C::SMEM));
     init = true;
   }
-  cstream_kernel<N, K, MAXM, S, KC, NCW, MT><<<16 * CL, C::NTH, C::SMEM, st>>>(static_cast<const __nv_bfloat16*>(x), static_cast<const uint8_t*>(w),
+  cstream_kernel<N, K, MAXM, S, KC, NCW, MT, NCL><<<NCL * CL, C::NTH, C::SMEM, st>>>(static_cast<const __nv_bfloat16*>(x), static_cast<const uint8_t*>(w),
                                           static_cast<__nv_bfloat16*>(out), m, dbg);
 }
 
-template <int N, int K, int MAXM, int S, int KC, int NCW, int MT>
+template <int N, int K, int MAXM, int S, int KC, int NCW, int MT, int NCL>
 void attrs_t(int* regs, int* local) {
   cudaFuncAttributes a;
-  cudaFuncGetAttributes(&a, cstream_kernel<N, K, MAXM, S, KC, NCW, MT>);
+  cudaFuncGetAttributes(&a, cstream_kernel<N, K, MAXM, S, KC, NCW, MT, NCL>);
   *regs = a.numRegs;
   *local = static_cast<int>(a.localSizeBytes);
 }
 }  // namespace cstream
+
+__global__ void probe_kernel(int* p) { if (p) p[0] = 0; }
+
+int cluster_capacity_impl(int cluster, int threads, int smem) {
+  cudaFuncSetAttribute(probe_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(cluster * 64, 1, 1);
+  cfg.blockDim = dim3(threads, 1, 1);
+  cfg.dynamicSmemBytes = smem;
+  cudaLaunchAttribute attr;
+  attr.id = cudaLaunchAttributeClusterDimension;
+  attr.val.clusterDim.x = cluster;
+  attr.val.clusterDim.y = 1;
+  attr.val.clusterDim.z = 1;
+  cfg.attrs = &attr;
+  cfg.numAttrs = 1;
+  int n = -1;
+  cudaError_t e = cudaOccupancyMaxActiveClusters(&n, probe_kernel, &cfg);
+  return e == cudaSuccess ? n : -100 - static_cast<int>(e);
+}
 
 bool launch_stream(int inst, const void* x, const void* w, void* out, int m, long long* dbg, cudaStream_t st) {
   switch (inst) {
@@ -625,6 +650,11 @@ STREAM_CPP = r"""
 
 bool launch_stream(int inst, const void* x, const void* w, void* out, int m, long long* dbg, cudaStream_t st);
 bool stream_attrs_impl(int inst, int* regs, int* local);
+int cluster_capacity_impl(int cluster, int threads, int smem);
+
+int64_t cluster_capacity(int64_t cluster, int64_t threads, int64_t smem) {
+  return cluster_capacity_impl(static_cast<int>(cluster), static_cast<int>(threads), static_cast<int>(smem));
+}
 
 // inst = index into the Python instance table (N, K, MAXM, S, ...); dbg = optional int64 [128, 8] timeline.
 torch::Tensor stream_gemm(torch::Tensor x, torch::Tensor w, int64_t n, int64_t maxm, int64_t inst, torch::Tensor dbg) {
@@ -645,58 +675,61 @@ std::vector<int64_t> stream_attrs(int64_t inst) {
 }
 """
 
-# Per weight shape (N, K): stage width KC, consumer warps NCW, m16 tiles per warp MT (N/16 rows = NCW*MT*16).
+# Per weight shape (N, K): stage width KC, consumer warps NCW, m16 tiles per warp MT, clusters NCL
+# (N/NCL rows per cluster = NCW*MT*16; grid = 8*NCL CTAs).
 STREAM_SHAPES = {
-    (2304, 8192): (64, 9, 1),   # qkv_gate: 144 rows x 1024 K per CTA, 18 KB stages
-    (4096, 8192): (64, 16, 1),  # pooler: 256 x 1024, 32 KB stages
-    (8192, 4096): (32, 16, 2),  # unpooler: 512 x 512, 32 KB stages
-    (8192, 1024): (32, 16, 2),  # o: 512 x 128, 32 KB stages
-    (1024, 4096): (64, 4, 1),   # unpooler slice (m <= 8): 64 x 512, 8 KB stages
+    (2304, 8192): (64, 9, 1, 16),   # qkv_gate: 144 rows x 1024 K per CTA, 18 KB stages
+    (4096, 8192): (64, 16, 1, 16),  # pooler: 256 x 1024, 32 KB stages
+    (8192, 4096): (32, 16, 2, 16),  # unpooler: 512 x 512, 32 KB stages
+    (8192, 1024): (32, 16, 2, 16),  # o: 512 x 128, 32 KB stages
+    (1024, 4096): (64, 4, 1, 16),   # unpooler slice (m <= 8): 64 x 512, 8 KB stages
 }
 STREAM_MAX_STAGES = 8
 STREAM_SMEM_LIMIT = 232448  # 227 KB opt-in per block
 # Layer -> largest m routed to the stream kernel (0 = never).
-STREAM_MAX_M = {"qkv_gate": 32, "o": 32, "pooler": 32, "unpooler": 32}
+STREAM_MAX_M = {"qkv_gate": 32, "unpooler": 8}
 STREAM_LAYERS = ("qkv_gate", "o", "pooler", "unpooler")
 STREAM_PROFILE = True  # diagnostics in prepare(): timings + per-CTA timelines. False in anything submitted.
 STREAM_PROFILE_STAGES = (3, 4, 6)  # extra ring depths built for qkv at MAXM 8 when profiling
 
 
-def _stream_stages(n: int, k: int, maxm: int) -> int:
-    kc = STREAM_SHAPES[(n, k)][0]
-    sb, ns, xp = (n // 16) * kc * 2, k // 8 // kc, k // 8 * 2 + 16
+def _stream_stages(n: int, k: int, maxm: int, kc: int, ncl: int) -> int:
+    sb, ns, xp = (n // ncl) * kc * 2, k // 8 // kc, k // 8 * 2 + 16
     return min(ns, STREAM_MAX_STAGES, (STREAM_SMEM_LIMIT - maxm * xp - 256) // sb)
 
 
 def _stream_instances() -> list:
-    inst = [(n, k, mm, _stream_stages(n, k, mm)) for (n, k) in STREAM_SHAPES for mm in (8, 16, 32)
-            if not (n == 1024 and mm > 8)]
+    """(N, K, MAXM, S, KC, NCW, MT, NCL); the first entry per (N, K, MAXM) is the production one."""
+    inst = []
+    for (n, k), (kc, ncw, mt, ncl) in STREAM_SHAPES.items():
+        for mm in ((8,) if n == 1024 else (8, 16, 32)):
+            inst.append((n, k, mm, _stream_stages(n, k, mm, kc, ncl), kc, ncw, mt, ncl))
     if STREAM_PROFILE:
-        inst += [(2304, 8192, 8, s) for s in STREAM_PROFILE_STAGES]
+        inst += [(2304, 8192, 8, s, 64, 9, 1, 16) for s in STREAM_PROFILE_STAGES]
+        inst += [(2304, 8192, 8, 8, 64, 12, 1, 12),   # 12 clusters x 192 rows = 96 CTAs
+                 (4096, 8192, 8, 6, 32, 16, 2, 8)]    # 8 clusters x 512 rows = 64 CTAs
     return inst
 
 
 def _build_stream_module():
-    cases = " ".join(
-        f"case {i}: cstream::FN<{n}, {k}, {mm}, {s}, {STREAM_SHAPES[(n, k)][0]}, {STREAM_SHAPES[(n, k)][1]}, "
-        f"{STREAM_SHAPES[(n, k)][2]}>(__VA_ARGS__); break;" for i, (n, k, mm, s) in enumerate(_stream_instances()))
+    cases = " ".join(f"case {i}: cstream::FN<{', '.join(map(str, t))}>(__VA_ARGS__); break;"
+                     for i, t in enumerate(_stream_instances()))
     src = f"#define STREAM_CASES(FN, ...) {cases}\n" + STREAM_CUDA
     t0 = time.perf_counter()
     mod = cpp_extension.load_inline(
         name=f"muse_stream_v13{'p' if STREAM_PROFILE else 's'}", cpp_sources=STREAM_CPP, cuda_sources=src,
-        functions=["stream_gemm", "stream_attrs"], extra_cflags=["-O3"],
+        functions=["stream_gemm", "stream_attrs", "cluster_capacity"], extra_cflags=["-O3"],
         extra_cuda_cflags=["-O3", "-std=c++20", "-gencode=arch=compute_90a,code=sm_90a"], verbose=False)
     print(f"[stream] load_inline build {time.perf_counter() - t0:.1f} s", flush=True)
     return mod
 
 
-def _pack_stream(w: torch.Tensor) -> torch.Tensor:
+def _pack_stream(w: torch.Tensor, kc: int, ncw: int, mt: int, ncl: int) -> torch.Tensor:
     """BF16 W [N, K] -> bytes in [cluster][rank][stage][warp][mt][k16 step][lane][8 bf16] order, where row =
     cluster*N/16 + (warp*MT + mt)*16 + hi*8 + g and k = rank*K/8 + stage*KC + step*16 + khalf*8 + 2*tq + pair.
     A lane's 8 values are its mma.sync m16n8k16 A fragment. Same bits, different order (lossless)."""
     n, k = w.shape
-    kc, ncw, mt = STREAM_SHAPES[(n, k)]
-    v = w.contiguous().view(16, ncw, mt, 2, 8, 8, k // 8 // kc, kc // 16, 2, 4, 2)
+    v = w.contiguous().view(ncl, ncw, mt, 2, 8, 8, k // 8 // kc, kc // 16, 2, 4, 2)
     # dims: 0 cluster, 1 warp, 2 mt, 3 hi, 4 g, 5 rank, 6 stage, 7 step, 8 khalf, 9 tq, 10 pair
     return v.permute(0, 5, 6, 1, 2, 7, 4, 9, 8, 3, 10).contiguous().view(-1).view(torch.uint8)
 
@@ -705,8 +738,8 @@ def _stream_maxm(m: int) -> int:
     return 8 if m <= 8 else (16 if m <= 16 else 32)
 
 
-def _stream_key(layer: str, n: int) -> str:
-    return "stream_unpool_slice" if layer == "unpooler" and n == 1024 else "stream_" + layer
+def _stream_key(layer: str, n: int, inst: tuple) -> str:
+    return ("stream_unpool_slice" if layer == "unpooler" and n == 1024 else "stream_" + layer) + str(inst[4:])
 
 
 def _stream(x: torch.Tensor, state: dict, layer: str, n: int, inst: int = -1, dbg: torch.Tensor = None) -> torch.Tensor:
@@ -715,7 +748,8 @@ def _stream(x: torch.Tensor, state: dict, layer: str, n: int, inst: int = -1, db
     maxm = _stream_maxm(x.shape[0])
     if inst < 0:
         inst = state["stream_inst"][(n, x.shape[1], maxm)]
-    return state["stream_mod"].stream_gemm(x, state[_stream_key(layer, n)], n, maxm, inst,
+    key = _stream_key(layer, n, state["stream_insts"][inst])
+    return state["stream_mod"].stream_gemm(x, state[key], n, maxm, inst,
                                            state["stream_nodbg"] if dbg is None else dbg)
 
 
@@ -723,23 +757,27 @@ def _prepare_stream(weights: dict, state: dict) -> None:
     mod = _build_stream_module()
     state["stream_mod"] = mod
     insts = _stream_instances()
+    state["stream_insts"] = insts
     state["stream_inst"] = {}
-    for i, (n, k, mm, s) in enumerate(insts):
-        state["stream_inst"].setdefault((n, k, mm), i)  # first entry = production depth
+    for i, t in enumerate(insts):
+        state["stream_inst"].setdefault(t[:3], i)  # first entry = production config
         regs, local = mod.stream_attrs(i)
-        print(f"[stream] inst {i} N={n} K={k} maxm={mm} S={s}: {regs} regs, {local} B local", flush=True)
+        print(f"[stream] inst {i} {t}: {regs} regs, {local} B local", flush=True)
     state["stream_nodbg"] = torch.empty(0, dtype=torch.int64, device="cuda")
     for layer in STREAM_LAYERS:
         if not STREAM_MAX_M.get(layer):
             continue
         w = weights[layer]
-        state["stream_" + layer] = _pack_stream(w)
         n, k = w.shape
+        for mm in (8, 16, 32):
+            t = insts[state["stream_inst"][(n, k, mm)]]
+            state.setdefault(_stream_key(layer, n, t), _pack_stream(w, *t[4:]))
         ms = tuple(m for m in (1, 5, 8, 9, 16, 17, 32) if m <= STREAM_MAX_M[layer])
         _validate_graph(lambda x, layer=layer, n=n: _stream(x, state, layer, n), w, ms, k, tol=5e-3, probe_tol=1e-3,
                         what=f"stream {layer}")
         if layer == "unpooler":
-            state["stream_unpool_slice"] = _pack_stream(w[:1024])
+            t = insts[state["stream_inst"][(1024, k, 8)]]
+            state[_stream_key(layer, 1024, t)] = _pack_stream(w[:1024], *t[4:])
             _validate_graph(lambda x: _stream(x, state, "unpooler", 1024), w[:1024], (1, 5, 8), k, tol=5e-3,
                             probe_tol=1e-3, what="stream unpooler slice")
     if STREAM_PROFILE:
@@ -747,34 +785,49 @@ def _prepare_stream(weights: dict, state: dict) -> None:
 
 
 def _profile_stream(weights: dict, state: dict) -> None:
-    """Diagnostics only (STREAM_PROFILE): cold-L2 event times of the stream kernel (and other ring depths) vs
-    cuBLAS, plus a per-CTA timeline (globaltimer, us from the earliest CTA start)."""
+    """Diagnostics only (STREAM_PROFILE): cluster capacity, cold-L2 event times of each stream config vs cuBLAS,
+    plus a per-CTA timeline (globaltimer, us from the earliest CTA start)."""
+    mod = state["stream_mod"]
+    for smem, thr in ((200_000, 320), (100_000, 320), (60_000, 160)):
+        caps = {c: mod.cluster_capacity(c, thr, smem) for c in (1, 2, 4, 8)}
+        print(f"[sprof] max active clusters at {smem} B smem, {thr} thr: {caps}", flush=True)
     flush = torch.empty(128 * 2**20 // 4, device="cuda")
     gen = torch.Generator(device="cuda").manual_seed(7)
-    dbg = torch.zeros(128, 8, dtype=torch.int64, device="cuda")
-    insts = _stream_instances()
-    cases = [("qkv_gate", 2304, 1), ("qkv_gate", 2304, 8), ("qkv_gate", 2304, 32), ("o", 8192, 1), ("o", 8192, 32),
-             ("pooler", 4096, 8), ("pooler", 4096, 32), ("unpooler", 8192, 16), ("unpooler", 1024, 1)]
+    insts = state["stream_insts"]
+    names = {(2304, 8192): "qkv_gate", (4096, 8192): "pooler", (8192, 4096): "unpooler", (8192, 1024): "o",
+             (1024, 4096): "unpooler"}
+    for t in insts:  # pack the profile-only configs
+        layer = names[t[:2]]
+        key = _stream_key(layer, t[0], t)
+        if key not in state:
+            state[key] = _pack_stream(weights[layer][: t[0]], *t[4:])
+    cases = [("qkv_gate", 2304, 1), ("qkv_gate", 2304, 8), ("qkv_gate", 2304, 32), ("pooler", 4096, 8),
+             ("unpooler", 1024, 1)]
     for layer, n, m in cases:
         k = weights[layer].shape[1]
         x = torch.randn(m, k, generator=gen, device="cuda").to(torch.bfloat16)
         w = weights[layer][:n]
-        line = [f"[sprof] {layer} n={n} m={m}: cublas {_time_cold_us(lambda: x @ w.T, flush):.1f}"]
-        for i, (n2, k2, mm, s) in enumerate(insts):
-            if (n2, k2, mm) == (n, k, _stream_maxm(m)):
-                line.append(f"S{s} {_time_cold_us(lambda i=i: _stream(x, state, layer, n, i), flush):.1f}")
-        print(" ".join(line), flush=True)
-        dbg.zero_()
-        flush.sum()
-        torch.cuda._sleep(200_000)
-        _stream(x, state, layer, n, -1, dbg)
-        torch.cuda.synchronize()
-        t = dbg.double().cpu()
-        t0 = t[:, 0].min()
-        q = lambda col: "{:.1f}/{:.1f}/{:.1f}".format(*(((t[:, col] - t0) / 1e3).quantile(
-            torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64))).tolist())
-        print(f"[sprof]   tl (min/med/max us) start {q(0)} x {q(1)} firstW {q(2)} lastW {q(3)} parked {q(4)} "
-              f"reduced {q(5)} prod {q(6)}", flush=True)
+        ref = x.double() @ w.double().T
+        print(f"[sprof] {layer} n={n} m={m}: cublas {_time_cold_us(lambda: x @ w.T, flush):.1f}", flush=True)
+        for i, t in enumerate(insts):
+            if t[:3] != (n, k, _stream_maxm(m)):
+                continue
+            us = _time_cold_us(lambda i=i: _stream(x, state, layer, n, i), flush)
+            dbg = torch.zeros(t[7] * 8, 8, dtype=torch.int64, device="cuda")
+            flush.sum()
+            torch.cuda._sleep(200_000)
+            out = _stream(x, state, layer, n, i, dbg)
+            torch.cuda.synchronize()
+            err = float((out.double() - ref).norm() / ref.norm())
+            tl = dbg.double().cpu()
+            t0 = tl[:, 0].min()
+            q = lambda col: "{:.1f}/{:.1f}/{:.1f}".format(*(((tl[:, col] - t0) / 1e3).quantile(
+                torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64))).tolist())
+            late = int(((tl[:, 0] - t0) > 1000).sum())
+            sms = len(set(tl[:, 7].long().tolist()))
+            print(f"[sprof]   S{t[3]} KC{t[4]} NCW{t[5]} MT{t[6]} NCL{t[7]}: {us:.1f} us, err {err:.1e}, late CTAs {late}, "
+                  f"SMs {sms}/{t[7] * 8} | start {q(0)} x {q(1)} firstW {q(2)} lastW {q(3)} parked {q(4)} "
+                  f"reduced {q(5)} prod {q(6)}", flush=True)
 
 POOLER_N, POOLER_K = 4096, 8192
 # Pooler at m <= POOLER_TRITON_MAX_M runs on the Triton kernel; above it cuBLAS. At m=32 the best
