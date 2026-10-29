@@ -30,7 +30,7 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_nvfp4_la
 
 from nvfp4 import dequantize
 
-PROFILE = False  # diagnostics in prepare(); must be False in anything submitted
+PROFILE = True  # diagnostics in prepare(); must be False in anything submitted
 # custom config per bs (scored shapes); other bs use _pick_cfg. Fallback when the custom path
 # is unavailable: SGLang Marlin, with block_size_m=16 at bs >= 128 (check 1 sweep).
 ROUTE = {1: 10, 8: 10, 16: 10, 32: "base", 128: "base", 256: "base"}
@@ -865,9 +865,9 @@ def prepare(weights):
     print(f"[prep] custom_ok={state['custom_ok']} shipped={shipped}", flush=True)
     if PROFILE:
         try:
-            _sweep(weights, state)
+            _diag(weights, state)
         except Exception as exc:  # noqa: BLE001
-            print("[prep] sweep failed:", str(exc)[:3000], flush=True)
+            print("[prep] diag failed:", str(exc)[:6000], flush=True)
     torch.cuda.synchronize()
     print(f"[prep] total {time.time() - t0:.1f}s", flush=True)
     return state
@@ -1076,3 +1076,312 @@ def _sweep(weights, state):
         print(f"[sweep] bs={bs} local={int(cnt.sum())} distinct={nd} maxcnt={int(cnt.max())} "
               f"floor(distinct)={floor:.1f} bsm={bsm_def} | {txt}", flush=True)
     del flush
+
+
+# ----------------------------------------------------------------------------------------
+# run-2 diagnostics (PROFILE only): HBM streaming microbench + wgmma RS unit test
+# ----------------------------------------------------------------------------------------
+def _pack_nat(wb, sf):
+    """Natural-K NVFP4 repack for the wgmma kernel (lossless bit permutation).
+    wb uint8 [N, K/2], sf uint8 [N, K/16] (rows in final order) -> uint8 [N/128, K/64, 8, 576]:
+    per (128-row tile, 64-K chunk, m16 tile): 32 lanes x 4 words (one per k16 step) of codes, then 64 B scales
+    ([g][row g kb0..3, row g+8 kb0..3])."""
+    n, k2 = wb.shape
+    k = 2 * k2
+    c = torch.stack((wb & 15, wb >> 4), dim=-1).reshape(n, k)
+    c = c.view(n // 16, 2, 8, k // 64, 4, 2, 4, 2).permute(0, 3, 2, 6, 4, 5, 1, 7).reshape(-1, 8).to(torch.int64)
+    word = torch.zeros(c.shape[0], dtype=torch.int64, device=wb.device)
+    for i in range(8):
+        ci = c[:, i]
+        word |= ((ci & 7) << _MAGPOS[i]) | (((ci >> 3) & 1) << _SGNPOS[i])
+    word = torch.where(word >= 2 ** 31, word - 2 ** 32, word).to(torch.int32)
+    codes = word.view(n // 16, k // 64, 128).view(torch.uint8)
+    b = sf if sf.dtype == torch.uint8 else sf.view(torch.uint8)
+    scales = b.reshape(n // 16, 2, 8, k // 64, 4).permute(0, 3, 2, 1, 4).reshape(n // 16, k // 64, 64)
+    blk = torch.cat((codes, scales), dim=-1)
+    return blk.view(n // 128, 8, k // 64, 576).permute(0, 2, 1, 3).contiguous()
+
+
+def _wgmma_decls(ns):
+    src = ["template <int N> DEVI void wgmma_rs(float* d, const uint32_t (&a)[4], uint64_t desc, int scd);\n"]
+    for n in ns:
+        r = n // 2
+        dl = ",".join("%" + str(i) for i in range(r))
+        asm = ("{\\n.reg .pred p;\\nsetp.ne.b32 p, %" + str(r + 5) + ", 0;\\n"
+               "wgmma.mma_async.sync.aligned.m64n" + str(n) + "k16.f32.bf16.bf16 {" + dl + "}, {%" + str(r) +
+               ",%" + str(r + 1) + ",%" + str(r + 2) + ",%" + str(r + 3) + "}, %" + str(r + 4) +
+               ", p, 1, 1, 0;\\n}\\n")
+        outs = ", ".join('"+f"(d[' + str(i) + '])' for i in range(r))
+        src.append("template <> DEVI void wgmma_rs<" + str(n) + ">(float* d, const uint32_t (&a)[4], uint64_t desc, int scd) {\n"
+                   '  asm volatile("' + asm + '" : ' + outs +
+                   ' : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc), "r"(scd));\n}\n')
+    return "".join(src)
+
+
+DIAG_HEAD = r"""
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <stdint.h>
+#define DEVI __device__ __forceinline__
+namespace dg {
+DEVI uint32_t smem_u32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
+DEVI void mbar_init(uint32_t a, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(a), "r"(c) : "memory"); }
+DEVI void mbar_expect_tx(uint32_t a, uint32_t tx) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" :: "r"(a), "r"(tx) : "memory");
+}
+DEVI void mbar_arrive(uint32_t a) { asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(a) : "memory"); }
+DEVI bool mbar_try(uint32_t a, uint32_t par) {
+  uint32_t ok;
+  asm volatile("{\n.reg .pred p;\nmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
+               : "=r"(ok) : "r"(a), "r"(par) : "memory");
+  return ok != 0;
+}
+DEVI void mbar_wait(uint32_t a, uint32_t par) { while (!mbar_try(a, par)) {} }
+DEVI void bulk_g2s(uint32_t dst, const void* src, uint32_t bytes, uint32_t mbar) {
+  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
+               :: "r"(dst), "l"(src), "r"(bytes), "r"(mbar) : "memory");
+}
+DEVI void bulk_g2s_ef(uint32_t dst, const void* src, uint32_t bytes, uint32_t mbar, uint64_t pol) {
+  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n"
+               :: "r"(dst), "l"(src), "r"(bytes), "r"(mbar), "l"(pol) : "memory");
+}
+DEVI uint32_t bmul2(uint32_t a, uint32_t b) {
+  uint32_t d;
+  asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(d) : "r"(a), "r"(b), "r"(0x80008000u));
+  return d;
+}
+DEVI uint64_t make_desc(uint32_t addr, uint32_t lbo, uint32_t sbo) {
+  return (uint64_t)((addr & 0x3FFFF) >> 4) | ((uint64_t)(lbo >> 4) << 16) | ((uint64_t)(sbo >> 4) << 32);
+}
+DEVI void wg_fence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
+DEVI void wg_commit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
+template <int N> DEVI void wg_wait() { asm volatile("wgmma.wait_group.sync.aligned %0;\n" :: "n"(N) : "memory"); }
+// natural-K dequant of one k16 step: q = packed word, s8 = {row g kb0..3, row g+8 kb0..3}
+template <int KB> DEVI void dq_step(uint32_t q, uint2 s8, uint32_t (&a)[4]) {
+  const uint32_t u = __byte_perm(s8.x, s8.y, KB | ((KB + 4) << 8));
+  const uint32_t v = ((u << 4) & 0x07F007F0u) + 0x77007700u;
+  const uint32_t sg = __byte_perm(v, 0u, 0x1010), sg8 = __byte_perm(v, 0u, 0x3232);
+  a[0] = bmul2(q & 0x81C081C0u, sg);
+  a[1] = bmul2((q << 3) & 0x81C081C0u, sg8);
+  a[2] = bmul2(((q << 6) & 0x01C001C0u) | ((q << 2) & 0x80008000u), sg);
+  a[3] = bmul2(((q >> 3) & 0x01C001C0u) | ((q << 1) & 0x80008000u), sg8);
+}
+"""
+
+DIAG_BODY = r"""
+template <int U>
+__global__ void __launch_bounds__(256) ldg_stream(const uint4* __restrict__ p, long n16, unsigned* out) {
+  unsigned acc = 0;
+  long i = (long)blockIdx.x * 256 + threadIdx.x;
+  const long st = (long)gridDim.x * 256;
+  for (; i + (U - 1) * st < n16; i += U * st) {
+    uint4 v[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) v[u] = __ldcs(p + i + u * st);
+#pragma unroll
+    for (int u = 0; u < U; ++u) acc ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w;
+  }
+  for (; i < n16; i += st) { const uint4 v = __ldcs(p + i); acc ^= v.x ^ v.y ^ v.z ^ v.w; }
+  if (acc == 0x9E3779B9u) out[0] = acc;
+}
+
+__global__ void __launch_bounds__(64) bulk_stream(const uint8_t* __restrict__ p, long nbytes, int ch, int S,
+                                                  int inter, int ef, unsigned* out) {
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + (size_t)S * ch);
+  const int tid = threadIdx.x;
+  const long nch = nbytes / ch;
+  long c0, cs, ce;
+  if (inter) { c0 = blockIdx.x; cs = gridDim.x; ce = nch; }
+  else { const long per = (nch + gridDim.x - 1) / gridDim.x; c0 = blockIdx.x * per; cs = 1; ce = min(nch, c0 + per); }
+  if (tid == 0) {
+    for (int s = 0; s < S; ++s) { mbar_init(smem_u32(bars + s), 1); mbar_init(smem_u32(bars + S + s), 1); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  if (tid == 0) {
+    uint64_t pol = 0;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+    int slot = 0; uint32_t ph = 0;
+    for (long c = c0; c < ce; c += cs) {
+      mbar_wait(smem_u32(bars + S + slot), ph ^ 1);
+      const uint32_t fb = smem_u32(bars + slot);
+      mbar_expect_tx(fb, ch);
+      if (ef) bulk_g2s_ef(smem_u32(sm + (size_t)slot * ch), p + c * ch, ch, fb, pol);
+      else bulk_g2s(smem_u32(sm + (size_t)slot * ch), p + c * ch, ch, fb);
+      if (++slot == S) { slot = 0; ph ^= 1; }
+    }
+  } else if (tid >= 32) {
+    const int lane = tid - 32;
+    unsigned acc = 0; int slot = 0; uint32_t ph = 0;
+    for (long c = c0; c < ce; c += cs) {
+      mbar_wait(smem_u32(bars + slot), ph);
+      acc ^= *reinterpret_cast<const unsigned*>(sm + (size_t)slot * ch + lane * 4);
+      __syncwarp();
+      if (lane == 0) mbar_arrive(smem_u32(bars + S + slot));
+      if (++slot == S) { slot = 0; ph ^= 1; }
+    }
+    if (acc == 0x9E3779B9u) out[0] = acc;
+  }
+}
+
+// D[64][N] = W[rows 0..63 of tile 0] . X[N][4096]^T via wgmma RS (A = dequantized regs, B = smem)
+template <int N>
+__global__ void __launch_bounds__(128) wgmma_test(const uint8_t* __restrict__ Wp, const __nv_bfloat16* __restrict__ X,
+                                                  float* __restrict__ D, int lbo, int sbo) {
+  __shared__ __align__(1024) uint8_t xs[N * 128 + 4096];   // pad: the swapped-LBO/SBO probe reads further
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+  float acc[N / 2];
+#pragma unroll
+  for (int i = 0; i < N / 2; ++i) acc[i] = 0.f;
+  for (int kc = 0; kc < 64; ++kc) {
+    __syncthreads();
+    for (int q = tid; q < N * 8; q += 128) {
+      const int r = q >> 3, j = q & 7;
+      const uint4 v = *reinterpret_cast<const uint4*>(X + (size_t)r * 4096 + kc * 64 + j * 8);
+      *reinterpret_cast<uint4*>(xs + (r >> 3) * 1024 + j * 128 + (r & 7) * 16) = v;
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    __syncthreads();
+    const uint8_t* blk = Wp + ((size_t)kc * 8 + warp) * 576;
+    const uint4 wq = *reinterpret_cast<const uint4*>(blk + lane * 16);
+    const uint2 s8 = *reinterpret_cast<const uint2*>(blk + 512 + g * 8);
+    uint32_t A0[4], A1[4], A2[4], A3[4];
+    dq_step<0>(wq.x, s8, A0);
+    dq_step<1>(wq.y, s8, A1);
+    dq_step<2>(wq.z, s8, A2);
+    dq_step<3>(wq.w, s8, A3);
+    const uint32_t base = smem_u32(xs);
+    wg_fence();
+    wgmma_rs<N>(acc, A0, make_desc(base + 0, lbo, sbo), 1);
+    wgmma_rs<N>(acc, A1, make_desc(base + 256, lbo, sbo), 1);
+    wgmma_rs<N>(acc, A2, make_desc(base + 512, lbo, sbo), 1);
+    wgmma_rs<N>(acc, A3, make_desc(base + 768, lbo, sbo), 1);
+    wg_commit();
+    wg_wait<0>();
+  }
+#pragma unroll
+  for (int nb = 0; nb < N / 8; ++nb) {
+    const int r0 = warp * 16 + g, c0 = nb * 8 + 2 * t;
+    D[r0 * N + c0] = acc[nb * 4 + 0];
+    D[r0 * N + c0 + 1] = acc[nb * 4 + 1];
+    D[(r0 + 8) * N + c0] = acc[nb * 4 + 2];
+    D[(r0 + 8) * N + c0 + 1] = acc[nb * 4 + 3];
+  }
+}
+}  // namespace dg
+
+void diag_ldg(torch::Tensor p, int64_t nbytes, int64_t grid, int64_t u, torch::Tensor out) {
+  cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const long n16 = nbytes / 16;
+  if (u == 4) dg::ldg_stream<4><<<grid, 256, 0, st>>>(reinterpret_cast<const uint4*>(p.data_ptr()), n16, (unsigned*)out.data_ptr());
+  else dg::ldg_stream<8><<<grid, 256, 0, st>>>(reinterpret_cast<const uint4*>(p.data_ptr()), n16, (unsigned*)out.data_ptr());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void diag_bulk(torch::Tensor p, int64_t nbytes, int64_t grid, int64_t ch, int64_t S, int64_t inter, int64_t ef,
+               torch::Tensor out) {
+  cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const size_t smem = (size_t)S * ch + 2 * S * 8;
+  C10_CUDA_CHECK(cudaFuncSetAttribute(dg::bulk_stream, cudaFuncAttributeMaxDynamicSharedMemorySize, 232448));
+  dg::bulk_stream<<<grid, 64, smem, st>>>(reinterpret_cast<const uint8_t*>(p.data_ptr()), nbytes, (int)ch, (int)S,
+                                          (int)inter, (int)ef, (unsigned*)out.data_ptr());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void diag_wgmma(torch::Tensor wp, torch::Tensor x, torch::Tensor d, int64_t n, int64_t lbo, int64_t sbo) {
+  cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const uint8_t* W = reinterpret_cast<const uint8_t*>(wp.data_ptr());
+  const __nv_bfloat16* X = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+  float* D = d.data_ptr<float>();
+  switch ((int)n) {
+    case 8: dg::wgmma_test<8><<<1, 128, 0, st>>>(W, X, D, (int)lbo, (int)sbo); break;
+    case 24: dg::wgmma_test<24><<<1, 128, 0, st>>>(W, X, D, (int)lbo, (int)sbo); break;
+    case 64: dg::wgmma_test<64><<<1, 128, 0, st>>>(W, X, D, (int)lbo, (int)sbo); break;
+    case 128: dg::wgmma_test<128><<<1, 128, 0, st>>>(W, X, D, (int)lbo, (int)sbo); break;
+    default: TORCH_CHECK(false, "diag_wgmma: bad n");
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+"""
+
+DIAG_DECL = r"""
+#include <torch/extension.h>
+void diag_ldg(torch::Tensor p, int64_t nbytes, int64_t grid, int64_t u, torch::Tensor out);
+void diag_bulk(torch::Tensor p, int64_t nbytes, int64_t grid, int64_t ch, int64_t S, int64_t inter, int64_t ef,
+               torch::Tensor out);
+void diag_wgmma(torch::Tensor wp, torch::Tensor x, torch::Tensor d, int64_t n, int64_t lbo, int64_t sbo);
+"""
+
+
+def _ev_time(fn, flush, reps=15):
+    ts = []
+    for _ in range(reps):
+        flush.sum()
+        torch.cuda._sleep(200_000)
+        a = torch.cuda.Event(enable_timing=True)
+        b = torch.cuda.Event(enable_timing=True)
+        a.record()
+        fn()
+        b.record()
+        torch.cuda.synchronize()
+        ts.append(a.elapsed_time(b) * 1000.0)
+    ts.sort()
+    return ts[len(ts) // 2]
+
+
+def _diag(weights, state):
+    from torch.utils.cpp_extension import load_inline
+    t0 = time.time()
+    src = DIAG_HEAD + _wgmma_decls((8, 24, 64, 128)) + DIAG_BODY
+    dx = load_inline(name="moe_diag_a2", cpp_sources=DIAG_DECL, cuda_sources=src,
+                     functions=["diag_ldg", "diag_bulk", "diag_wgmma"],
+                     extra_cuda_cflags=["-O3", "-std=c++20", "-gencode=arch=compute_90a,code=sm_90a",
+                                        "-Xptxas=-v"], verbose=True)
+    print(f"[diag] compiled {time.time() - t0:.1f}s", flush=True)
+    # ---- HBM streaming microbench on the v2 stage-major w13 buffer ----
+    buf = state["custom"][1]["w13"].view(torch.uint8).view(-1)
+    per = 512 * 64 * 128 * 4
+    flush = torch.empty(32 * 1024 * 1024, dtype=torch.float32, device="cuda").normal_()
+    out = torch.zeros(4, dtype=torch.int32, device="cuda")
+    nsm = torch.cuda.get_device_properties(0).multi_processor_count
+    empty = _ev_time(lambda: dx.diag_ldg(buf, 0, nsm, 4, out), flush)
+    print(f"[diag] empty-kernel event time {empty:.1f} us (subtracted below)", flush=True)
+    variants = [("ldg U4 g8x", lambda nb: dx.diag_ldg(buf, nb, nsm * 8, 4, out)),
+                ("ldg U8 g4x", lambda nb: dx.diag_ldg(buf, nb, nsm * 4, 8, out))]
+    for ch, S, gm, inter, ef in ((4608, 40, 1, 1, 0), (9216, 20, 1, 1, 0), (18432, 10, 1, 1, 0), (36864, 5, 1, 1, 0),
+                                 (9216, 20, 1, 0, 0), (9216, 20, 1, 1, 1), (9216, 10, 2, 1, 0), (9216, 8, 1, 1, 0),
+                                 (9216, 4, 1, 1, 0), (16384, 12, 1, 1, 0)):
+        name = f"bulk ch{ch // 1024}K S{S} ({S * ch // 1024}K) g{gm}x {'int' if inter else 'blk'}{' EF' if ef else ''}"
+        variants.append((name, lambda nb, ch=ch, S=S, gm=gm, inter=inter, ef=ef:
+                         dx.diag_bulk(buf, nb, nsm * gm, ch, S, inter, ef, out)))
+    for E in (2, 9, 18):
+        nb = E * per
+        line = []
+        dst = torch.empty(nb, dtype=torch.uint8, device="cuda")
+        t = _ev_time(lambda: dst.copy_(buf[:nb]), flush) - empty
+        line.append(f"torch copy (r+w) {2 * nb / t / 1e6:.2f}")
+        for name, fn in variants:
+            t = _ev_time(lambda: fn(nb), flush) - empty
+            line.append(f"{name} {nb / t / 1e6:.2f} ({t:.1f}us)")
+        del dst
+        print(f"[diag] E={E} ({nb / 1e6:.0f} MB) TB/s: " + " | ".join(line), flush=True)
+    del flush
+    # ---- wgmma RS unit test (w2 expert 3, rows 0..63) ----
+    e = 3
+    wp = _pack_nat(weights["w2"][e], weights["w2_sf"][e].view(torch.uint8))
+    wdq = dequantize(weights["w2"][e], weights["w2_sf"][e], weights["w2_gs"][e]).float()[:64]
+    alpha = float(weights["w2_gs"][e].float()) * 256.0
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    for n in (8, 24, 64, 128):
+        x = torch.randn((n, 4096), generator=gen, device="cuda").to(torch.bfloat16)
+        ref = wdq @ x.float().T
+        for lbo, sbo in ((128, 1024), (1024, 128)):
+            d = torch.zeros((64, n), dtype=torch.float32, device="cuda")
+            dx.diag_wgmma(wp, x, d, n, lbo, sbo)
+            torch.cuda.synchronize()
+            err = float((d * alpha - ref).norm() / ref.norm())
+            print(f"[diag] wgmma N={n} lbo{lbo}/sbo{sbo} err={err:.3e}", flush=True)
+    del wp
