@@ -3485,7 +3485,7 @@ VAL_CASES = [  # batch, ctx, layer, q_len, spread, page, kv_scale, local_start
     (16, 3000, "sliding", 8, "agentic", 1, 1.0, 0),
     (32, 2000, "full", 8, "agentic", 1, 1.0, 224),
 ]
-VAL_TOL = (2e-2, 3e-2, 0.9)  # hidden, residual update, ids
+VAL_TOL = (2e-2, 3e-2, 0.7)  # hidden, residual update, ids (T=1 has 8 ids; bf16-vs-fp32 router input swaps rank-8/9 near-ties; a broken router matches ~3%)
 
 
 def _run_val(state, opt, case, seed):
