@@ -46,7 +46,7 @@ class Inputs(TypedDict):
 
 
 PROFILE = False         # import-time sweep (diagnostics only; off in anything submitted)
-TUNE_DIAG = True       # print per-route timings at import (diagnostic only; never affects routing)
+TUNE_DIAG = False       # print per-route timings at import (diagnostic only; never affects routing)
 SELFTEST = True         # validate custom paths at import on synthetic inputs
 RMS_EPS = 1e-5
 FP8 = torch.float8_e4m3fn
@@ -945,7 +945,7 @@ def _split(data, variant=None, nsp=None):
     return out
 
 
-_SPLIT_TABLE = {}   # (q_len, batch bucket) -> (variant, nsp); filled from the diag sweep
+_SPLIT_TABLE = {(1, 16): (2, 56), (1, 32): (2, 28)}   # from [tune] of check 11 (08f6d450732e435f)
 CL_VARIANTS = {"cluster": 0, "clpad": 1, "cldeep": 2, "clrg2": 3, "clrg4": 4}
 ROUTES = {"base": _baseline, "fa3pre": _fa3pre, "split": _split}
 for _n, _v in CL_VARIANTS.items():
@@ -957,8 +957,8 @@ _OK = {(r, c): False for r in CUSTOM for c in ("s", "f")}
 # 4feea348bd134ad4 (v1). No timing at load time; a route is used only if the self-test validated it.
 _BEST = {
     ("s", 1, 1): "clpad", ("f", 1, 1): "fa3pre",
-    ("s", 1, 16): "cluster", ("f", 1, 16): "fa3pre",
-    ("s", 1, 32): "cluster", ("f", 1, 32): "fa3pre",
+    ("s", 1, 16): "cluster", ("f", 1, 16): "split",
+    ("s", 1, 32): "cluster", ("f", 1, 32): "split",
     ("s", 8, 1): "clrg4", ("f", 8, 1): "fa3pre",
     ("s", 8, 16): "fa3pre", ("f", 8, 16): "fa3pre",
     ("s", 8, 32): "fa3pre", ("f", 8, 32): "fa3pre",
