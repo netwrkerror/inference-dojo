@@ -46,7 +46,7 @@ class Inputs(TypedDict):
 
 
 PROFILE = False         # import-time sweep (diagnostics only; off in anything submitted)
-TUNE_DIAG = True        # print per-route timings at import (diagnostic only; never affects routing)
+TUNE_DIAG = False       # print per-route timings at import (diagnostic only; never affects routing)
 SELFTEST = True         # validate custom paths at import on synthetic inputs
 RMS_EPS = 1e-5
 FP8 = torch.float8_e4m3fn
@@ -792,8 +792,8 @@ _BEST = {
     ("s", 1, 16): "cluster", ("f", 1, 16): "fa3pre",
     ("s", 1, 32): "cluster", ("f", 1, 32): "fa3pre",
     ("s", 8, 1): "clrg4", ("f", 8, 1): "fa3pre",
-    ("s", 8, 16): "cluster", ("f", 8, 16): "fa3pre",
-    ("s", 8, 32): "cluster", ("f", 8, 32): "fa3pre",
+    ("s", 8, 16): "fa3pre", ("f", 8, 16): "fa3pre",
+    ("s", 8, 32): "fa3pre", ("f", 8, 32): "fa3pre",
 }
 _TUNED = {}  # PROFILE-only diagnostics; never read by _route
 
