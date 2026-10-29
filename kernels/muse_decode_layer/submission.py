@@ -1528,7 +1528,7 @@ __global__ void __launch_bounds__(256) xperm_kernel(const uint32_t* __restrict__
 // gathers), then CW consumer warpgroups of 64 weight rows each. Work item = (expert, token chunk, CW*64-row tile);
 // stream-K: the items' W stages (units) are split evenly over the grid; split items are summed by their last segment.
 // PK: K-permuted packing (one scale pair per lane per k64). DBG (timing only): 3 = no HBM weight traffic.
-template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING>
+template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT>
 __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   constexpr int NTH = 128 + CW * 128;
   constexpr int ROWS = CW * 64 * MW;          // MW m16 tiles per consumer warp (MW > 1 only for mma.sync)
@@ -1544,6 +1544,7 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   constexpr int NCW = CW * 4;                 // consumer warps
   constexpr int NA = NT / 2;
   constexpr int XKB = WC::XKB;
+  static_assert(!CT || AM == 2, "CT layout only wired for the mma.sync path");
   static_assert(KBS >= 1 && KBS % XKB == 0 && (AM == 2 || MW == 1) && (AM != 2 || PK), "bad wg config");
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sw = smem;
@@ -1659,10 +1660,14 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
             mbar_arrive(su32(wfull + slot));
           } else {
             mbar_expect_tx(su32(wfull + slot), WST);
+            if (CT) {   // CT: ROWS-row tile packed contiguously per k64 -> one WST-byte copy per stage
+              bulk_g2s_ef(su32(sw + slot * WST), src + (size_t)s * WST, WST, su32(wfull + slot), pol);
+            } else {
 #pragma unroll
-            for (int b = 0; b < NSUB; ++b)
-              bulk_g2s_ef(su32(sw + slot * WST + b * SUBB), src + (size_t)b * (64 * 4608) + s * SUBB, SUBB,
-                          su32(wfull + slot), pol);
+              for (int b = 0; b < NSUB; ++b)
+                bulk_g2s_ef(su32(sw + slot * WST + b * SUBB), src + (size_t)b * (64 * 4608) + s * SUBB, SUBB,
+                            su32(wfull + slot), pol);
+            }
           }
           if (++slot == SW) { slot = 0; ph ^= 1; }
         }
@@ -1742,7 +1747,8 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
 #pragma unroll
           for (int m = 0; m < MW; ++m) {
             const int mi = wq * MW + m;
-            const uint8_t* blk = sw + wslot * WST + (mi >> 3) * SUBB + kk * 4608 + (mi & 7) * 576;
+            const uint8_t* blk = CT ? sw + wslot * WST + kk * (NSUB * 4608) + mi * 576
+                                    : sw + wslot * WST + (mi >> 3) * SUBB + kk * 4608 + (mi & 7) * 576;
             qn[m] = *reinterpret_cast<const uint4*>(blk + lane * 16);
             sn[m] = *reinterpret_cast<const uint16_t*>(blk + 512 + lane * 2);
           }
@@ -2009,9 +2015,9 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   }
 }
 
-template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING>
+template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT>
 void wg_launch(const P& p, cudaStream_t st) {
-  auto kern = wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING>;
+  auto kern = wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING, CT>;
   const size_t smem = (size_t)WCfg<NT, CW, AM, RING>::FIXED + (size_t)p.M * 8 * 4 + (size_t)32 * ((p.M + 31) / 32) * 4;
   TORCH_CHECK(smem <= 232448, "moe_wg: smem too large for M=", p.M);
   constexpr int TPE = (MODE == 1 ? 8192 : 4096) / (CW * 64 * MW);
@@ -2027,17 +2033,18 @@ void wg_launch(const P& p, cudaStream_t st) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING>
+template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT>
 std::vector<int64_t> wg_attrs_t() {
   cudaFuncAttributes a;
-  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING>));
+  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING, CT>));
   return {(int64_t)a.numRegs, (int64_t)a.localSizeBytes};
 }
 }  // namespace wg
 
-// id, NT, CW, PK, DBG, AM (0 RS wgmma, 1 SS wgmma, 2 mma.sync), MW (m16 tiles/warp, mma.sync), SPLIT (accumulators), RING
-#define WG_CFGS(X)                   \
-  X(95, 16, 4, 1, 0, 2, 2, 1, 0)
+// id, NT, CW, PK, DBG, AM (0 RS wgmma, 1 SS wgmma, 2 mma.sync), MW (m16 tiles/warp, mma.sync), SPLIT (accumulators), RING,
+// CT (1: weights packed in contiguous CW*64*MW-row tiles, one bulk copy per stage)
+#define WG_CFGS(X)                      \
+  X(111, 16, 4, 1, 0, 2, 2, 1, 0, 1)
 
 void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
             torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start, torch::Tensor wsp,
@@ -2097,7 +2104,8 @@ void moe_xperm(torch::Tensor x, torch::Tensor y);
 std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg);
 """
 
-WG_CFGS = {95: (16, 1, 4, 2, 0)}   # id -> (NT, PK, CW, AM, RING)   # cfg id -> (NT, PK); match C++ WG_CFGS
+WG_CFGS = {111: (16, 1, 4, 2, 0)}   # id -> (NT, PK, CW, AM, RING)
+WG_CT = {111: 512}   # cfg -> contiguous tile rows (packing variant)   # cfg id -> (NT, PK); match C++ WG_CFGS
 WG_DBG = {}   # timing-only variants (wrong output by design), never validated or routed
 
 
@@ -2108,7 +2116,7 @@ def _wg_max_m(nt, cw, am, ring=0):
     return max(m for m in range(1, 2049) if fixed + m * 32 + 128 * ((m + 31) // 32) <= 232448)
 
 
-def _pack_pk(wb, sf):
+def _pack_pk(wb, sf, tile=128):
     """K-permuted NVFP4 repack (v2 _pack_codes/_pack_scales bit layout, lossless) in the bulk-copy block order
     [N/128][K/64][8 m16][512 B codes + 64 B scales]: lane (g,t) holds one 16-K scale group per 64-K chunk."""
     n, k2 = wb.shape
@@ -2116,7 +2124,7 @@ def _pack_pk(wb, sf):
     codes = _pack_codes(wb).view(torch.uint8).view(n // 16, k // 64, 512)
     scales = _pack_scales(sf).view(n // 16, k // 64, 64)
     blk = torch.cat((codes, scales), dim=-1)
-    return blk.view(n // 128, 8, k // 64, 576).permute(0, 2, 1, 3).contiguous()
+    return blk.view(n // tile, tile // 16, k // 64, 576).permute(0, 2, 1, 3).contiguous()
 
 
 
@@ -2127,8 +2135,8 @@ def _wg_prepare(weights, start, count):
     w2 = torch.empty((count, 4096 * 2048 * 9 // 8), dtype=torch.uint8, device=dev)
     for j in range(count):
         e = start + j
-        w13[j] = _pack_pk(_gateup_rows(weights["w13"][e]), _gateup_rows(weights["w13_sf"][e].view(torch.uint8))).view(-1)
-        w2[j] = _pack_pk(weights["w2"][e], weights["w2_sf"][e].view(torch.uint8)).view(-1)
+        w13[j] = _pack_pk(_gateup_rows(weights["w13"][e]), _gateup_rows(weights["w13_sf"][e].view(torch.uint8)), WG_CT[WG_CFG]).view(-1)
+        w2[j] = _pack_pk(weights["w2"][e], weights["w2_sf"][e].view(torch.uint8), WG_CT[WG_CFG]).view(-1)
     sl = slice(start, start + count)
     nsm = torch.cuda.get_device_properties(dev).multi_processor_count
     return {"w13": w13, "w2": w2,
@@ -3072,8 +3080,8 @@ def _attn_route(cfg):
             or cfg["q_len"] not in (1, 8):
         return None
     if cfg["window"]:
-        if cfg["q_len"] == 1 and cfg["batch"] < 24:
-            return 0
+        if cfg["q_len"] == 1:
+            return 0  # cluster for B1/B16/B32 (attn v4 _BEST, fa30c95: ("s",1,32) -> cluster; was fa3pre at B32 here)
         if cfg["q_len"] == 8 and cfg["batch"] <= 2:
             return 4
     elif cfg["q_len"] == 1 and cfg["batch"] >= 16:
@@ -3096,7 +3104,7 @@ def _rmsnorm(x, w):
     _rmsnorm_kernel[(x.shape[0],)](x, w, out, RMS_EPS, N=x.shape[1], num_warps=8)
     return out
 EXPERTS_CUSTOM_MAX_T = 16
-WG_CFG = 95  # moe v4 ROUTE: wg95 for every T
+WG_CFG = 111  # moe v5 (80de471) ROUTE: cfg 111 = wg95 + contiguous 512-row CT weight packing, every T
 EXPERTS_BSM16_MIN_T = 128
 CUSTOM_MOE_CFG = 10  # stage-major layout, cfg 0 (moe v2 bs 1/8/16)
 
@@ -3227,6 +3235,8 @@ def _layer(data, state, opt):
     if not torch.cuda.is_current_stream_capturing():
         for tensor in (topk_weights, topk_ids):
             tensor.record_stream(main_stream)
+        if state.get("cap") is not None:  # validation only (prepare): keep this run's router logits
+            state["cap"]["logits"] = logits.detach().clone()
     local_ids = (topk_ids - data["local_start"]) % N_EXPERTS
     if opt["prenorm"]:
         x = _rmsnorm(expert_input, state["pre_expert_w"])
@@ -3338,6 +3348,15 @@ def prepare(weights):
     state["pre_expert_w"] = state["pre_expert_norm"]._get_effective_weight().detach().to(torch.bfloat16).contiguous()
     print(f"[prep] builds done {time.perf_counter() - t0:.1f}s opt={opt}", flush=True)
     state["coef"] = _coefs(weights)
+    state["router_bias64"] = weights["router_bias"].double().contiguous()
+    state["cap"] = None
+    try:
+        if not _selfcheck_ids(state):
+            print("[prep] ids self-check FAILED: router swap switched off", flush=True)
+            opt["router"] = False
+    except Exception as exc:  # noqa: BLE001
+        print("[prep] ids self-check crashed:", str(exc)[:1000], flush=True)
+        opt["router"] = False
     try:
         _op_diffs(state, opt)
     except Exception as exc:  # noqa: BLE001
@@ -3357,6 +3376,28 @@ def prepare(weights):
     torch.cuda.synchronize()
     print(f"[prep] total {time.perf_counter() - t0:.1f}s", flush=True)
     return state
+
+
+def _selfcheck_ids(state):
+    """The tie-aware ids check must (1) pass a router that differs from the reference only by tiny noise, (2) FAIL a
+    deliberately wrong router (permuted / rolled expert scores, agreement ~3%). Synthetic logits, eager, untimed."""
+    gen = torch.Generator(device="cuda").manual_seed(4242)
+    ok = True
+    for t in (1, 16, 128):
+        logits = torch.randn(t, N_EXPERTS, generator=gen, device="cuda") * 4.0
+        ref = state["routing"](None, logits, TOP_K, True)[1]
+        sel = _sel_scores(logits, state)
+        perm = torch.randperm(N_EXPERTS, generator=gen, device="cuda")
+        wrong = state["routing"](None, logits[:, perm].contiguous(), TOP_K, True)[1]
+        rolled = state["routing"](None, logits.roll(1, dims=-1).contiguous(), TOP_K, True)[1]
+        near = state["routing"](None, (logits + 1e-4 * torch.randn_like(logits)).contiguous(), TOP_K, True)[1]
+        a_w, a_r = _ids_agree(wrong, ref, sel=sel), _ids_agree(rolled, ref, sel=sel)
+        a_n = _ids_agree(near, ref, sel=sel)
+        good = a_w < VAL_TOL[2] and a_r < VAL_TOL[2] and a_n >= VAL_TOL[2]
+        print(f"[ids selfcheck] T={t}: permuted {a_w:.3f} rolled {a_r:.3f} (must be < {VAL_TOL[2]}), "
+              f"1e-4 noise {a_n:.3f} (must be >= {VAL_TOL[2]}) {'ok' if good else 'FAIL'}", flush=True)
+        ok &= good
+    return ok
 
 
 def _op_diffs(state, opt):
@@ -3463,13 +3504,40 @@ def _clone(data):
     return {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in data.items()}
 
 
-def _cmp(a, b, coef, s_in):
+def _cmp(a, b, coef, s_in, sel=None):
     """(hidden rel err, residual-update rel err, ids match fraction) of output a against b."""
     h = float((a[0].float() - b[0].float()).norm() / b[0].float().norm())
     ua, ub = a[1] - coef * s_in, b[1] - coef * s_in
     r = float((ua - ub).norm() / ub.norm())
-    ids = float((a[2].sort(-1).values == b[2].sort(-1).values).float().mean())
-    return h, r, ids
+    return h, r, _ids_agree(a[2], b[2], sel=sel)
+
+
+TIE_TOL = 2e-3  # absolute, on the selection score sigmoid(0.17678 * logit) + bias (see _ids_agree)
+
+
+def _sel_scores(logits, state):
+    """FP64 selection score the routing op ranks experts by: sigmoid(router_output_multiplier * logit) + bias."""
+    return torch.sigmoid(0.1767766952966369 * logits.double()) + state["router_bias64"]
+
+
+def _ids_agree(ia, ib, logits=None, sel=None):
+    """Fraction of the T*8 top-k ids on which a and b agree, as SETS per row. With reference selection scores
+    (sel [T,256] FP64, from the reference router's logits), a disagreement is forgiven when the experts swapped
+    in/out have reference scores within TIE_TOL: such a swap is a near-tie flipped by bf16-vs-fp32 router input
+    rounding (rank 8 vs 9), not a router bug. Swapped experts are paired by descending reference score."""
+    A, B = ia.cpu().tolist(), ib.cpu().tolist()
+    S = sel.cpu().tolist() if sel is not None else None
+    bad = 0
+    for r in range(len(A)):
+        xa, xb = set(A[r]), set(B[r])
+        da, db = sorted(xa - xb), sorted(xb - xa)
+        if S is None:
+            bad += len(da)
+            continue
+        da.sort(key=lambda e: -S[r][e])
+        db.sort(key=lambda e: -S[r][e])
+        bad += sum(1 for ea, eb in zip(da, db) if abs(S[r][ea] - S[r][eb]) > TIE_TOL)
+    return 1.0 - bad / (8 * len(A))
 
 
 VAL_CASES = [  # batch, ctx, layer, q_len, spread, page, kv_scale, local_start
@@ -3485,13 +3553,16 @@ VAL_CASES = [  # batch, ctx, layer, q_len, spread, page, kv_scale, local_start
     (16, 3000, "sliding", 8, "agentic", 1, 1.0, 0),
     (32, 2000, "full", 8, "agentic", 1, 1.0, 224),
 ]
-VAL_TOL = (2e-2, 3e-2, 0.7)  # hidden, residual update, ids (T=1 has 8 ids; bf16-vs-fp32 router input swaps rank-8/9 near-ties; a broken router matches ~3%)
+VAL_TOL = (2e-2, 3e-2, 0.9)  # hidden, residual update, ids (set agreement, near-tie swaps forgiven: _ids_agree)
 
 
 def _run_val(state, opt, case, seed):
     b, ctx, layer, ql, spread, page, kvs, ls = case
     data = _gen_input(b, ctx, layer, seed, ql, spread, page, kvs, ls)
+    state["cap"] = {}
     ref = _layer(_clone(data), state, OFF)
+    sel = _sel_scores(state["cap"]["logits"], state)
+    state["cap"] = None
     got = _layer(_clone(data), state, opt)
     # graph capture + 2 replays on fresh inputs
     d0 = _clone(data)
@@ -3500,15 +3571,18 @@ def _run_val(state, opt, case, seed):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         gout = _layer(d0, state, opt)
-    worst = _cmp(got, ref, state["coef"], data["stream"])
+    worst = _cmp(got, ref, state["coef"], data["stream"], sel)
     for rep in range(2):
         fresh = _gen_input(b, ctx, layer, seed + 100 + rep, ql, spread, page, kvs, ls)
         for k, v in fresh.items():
             if isinstance(v, torch.Tensor) and k in d0 and d0[k] is not None and d0[k].shape == v.shape:
                 d0[k].copy_(v)
+        state["cap"] = {}
         ref2 = _layer(_clone(fresh), state, OFF)
+        sel2 = _sel_scores(state["cap"]["logits"], state)
+        state["cap"] = None
         graph.replay()
-        c = _cmp(gout, ref2, state["coef"], fresh["stream"])
+        c = _cmp(gout, ref2, state["coef"], fresh["stream"], sel2)
         worst = (max(worst[0], c[0]), max(worst[1], c[1]), min(worst[2], c[2]))
     del graph
     return worst
