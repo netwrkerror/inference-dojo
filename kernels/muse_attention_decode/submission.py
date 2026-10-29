@@ -46,7 +46,7 @@ class Inputs(TypedDict):
 
 
 PROFILE = False         # import-time sweep (diagnostics only; off in anything submitted)
-TUNE_DIAG = False       # print per-route timings at import (diagnostic only; never affects routing)
+TUNE_DIAG = True       # print per-route timings at import (diagnostic only; never affects routing)
 SELFTEST = True         # validate custom paths at import on synthetic inputs
 RMS_EPS = 1e-5
 FP8 = torch.float8_e4m3fn
@@ -157,6 +157,7 @@ struct AttnParams {
   __nv_bfloat16* out;
   int hq, hkv, window, rope;
   float sc;   // qk_scale_factor * sm_scale * log2(e) * kv_scale
+  int nsp; float* gpart;   // split-KV: number of splits, global partials [B][pairs][nsp][R][PSTRIDE]
 };
 
 DEVI uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
@@ -307,8 +308,8 @@ DEVI void tile_compute(WarpState& st, uint32_t kbase, uint32_t vbase, int nsub, 
 }
 
 // L: query tokens per request; RG: row groups (CTAs splitting the L tokens); NS: pipeline stages.
-template <int L, int RG, int NS, int MINB>
-__global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_cluster_kernel(AttnParams p) {
+template <int L, int RG, int NS, bool SPLIT>
+DEVI void attn_body(const AttnParams& p) {
   constexpr int LT = L / RG;              // tokens handled by this CTA
   constexpr int NST = NS;
   constexpr int MTH = (8 * LT + 15) / 16;  // m-tiles per kv head
@@ -325,14 +326,14 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
   int* ent = reinterpret_cast<int*>(newv + 16 * ROWB);  // [2*NST][64] page entries
   float* part = reinterpret_cast<float*>(smem);    // aliases the stages after the key loop
 
-  cg::cluster_group cluster = cg::this_cluster();
-  const int rank = (int)cluster.block_rank();
+  const int ncl = SPLIT ? p.nsp : CL;
+  const int rank = SPLIT ? (int)blockIdx.x : (int)cg::this_cluster().block_rank();
   const int pair = blockIdx.y / RG, rg = blockIdx.y % RG, jbase = rg * LT, b = blockIdx.z;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int seq = p.seq_lens[b];
   const int lo = p.window ? max(0, seq - (p.window - 1)) : 0;
   const int nold = seq - lo;
-  const int chunk = ((nold + CL * 16 - 1) / (CL * 16)) * 16;
+  const int chunk = ((nold + ncl * 16 - 1) / (ncl * 16)) * 16;
   const int s0 = min(seq, lo + rank * chunk);
   const int s1 = min(seq, s0 + chunk);
   const int ntiles = (s1 - s0 + TK - 1) / TK;
@@ -368,7 +369,7 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
   for (int t = 0; t < NST - 1; t++) load_ent(t);
   cp_commit();
 
-  const bool do_new = (rank == CL - 1);
+  const bool do_new = (rank == ncl - 1);
   for (int i = tid; i < 2 * QROWS * HD / 16; i += NTH) reinterpret_cast<uint4*>(q_s)[i] = make_uint4(0, 0, 0, 0);
   if (do_new)
     for (int i = tid; i < 2 * 16 * ROWB / 16; i += NTH) reinterpret_cast<uint4*>(newk)[i] = make_uint4(0, 0, 0, 0);
@@ -514,6 +515,40 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
       }
     }
   }
+  if constexpr (SPLIT) {
+    // ---- split-KV: merge this CTA's KG key-group partials (fixed order) and write one (m, l, O[64]) per row ----
+    __syncthreads();
+    const int pairs = p.hkv / 2;
+    float* gp = p.gpart + ((((long long)b * pairs + pair) * p.nsp + rank) * R) * PSTRIDE;
+    const int dl = tid & 15;
+    for (int r = tid >> 4; r < R; r += NTH / 16) {
+      float mv[KG], lv[KG];
+      float4 ov[KG];
+#pragma unroll
+      for (int src = 0; src < KG; src++) {
+        const float* rp = part + (src * R + r) * PSTRIDE;
+        const float2 ml = *reinterpret_cast<const float2*>(rp);
+        mv[src] = ml.x; lv[src] = ml.y;
+        ov[src] = *reinterpret_cast<const float4*>(rp + 4 + dl * 4);
+      }
+      float M = -INFINITY;
+#pragma unroll
+      for (int src = 0; src < KG; src++) M = fmaxf(M, mv[src]);
+      const float Mu = (M == -INFINITY) ? 0.f : M;
+      float lsum = 0.f;
+      float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+      for (int src = 0; src < KG; src++) {
+        const float w = exp2f(mv[src] - Mu);
+        lsum += w * lv[src];
+        o.x += w * ov[src].x; o.y += w * ov[src].y; o.z += w * ov[src].z; o.w += w * ov[src].w;
+      }
+      float* rp = gp + r * PSTRIDE;
+      if (dl == 0) *reinterpret_cast<float2*>(rp) = make_float2(M, lsum);
+      *reinterpret_cast<float4*>(rp + 4 + dl * 4) = o;
+    }
+    return;
+  } else {
   // gate prefetch (independent of the partials) before the cluster barrier
   constexpr int RPR = R / CL;
   const int rl = tid >> 4, dl = tid & 15;
@@ -524,6 +559,7 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
   if (rl < RPR)
     graw = __ldg(reinterpret_cast<const uint2*>(p.qkv + t_c * p.qkv_stride + (long long)(p.hq + 2 * p.hkv) * HD + head_c * HD + dl * 4));
   const float vsc = p.v_scale[0];
+  cg::cluster_group cluster = cg::this_cluster();
   cluster.sync();
   // ---- cluster combine (DSMEM) + rmsnorm * sigmoid(gate) ----
   if (rl < RPR) {
@@ -566,6 +602,53 @@ __global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_clu
     *reinterpret_cast<uint2*>(p.out + t_c * (long long)p.hq * HD + head_c * HD + dl * 4) = wr;
   }
   cluster.sync();
+  }
+}
+
+template <int L, int RG, int NS, int MINB>
+__global__ void __cluster_dims__(CL, 1, 1) __launch_bounds__(NTH, MINB) attn_cluster_kernel(AttnParams p) {
+  attn_body<L, RG, NS, false>(p);
+}
+template <int L, int NS, int MINB>
+__global__ void __launch_bounds__(NTH, MINB) attn_split_kernel(AttnParams p) {
+  attn_body<L, 1, NS, true>(p);
+}
+
+// one warp per (request, token, q head): merge the nsp split partials in fixed order, rmsnorm * sigmoid(gate)
+__global__ void split_combine_kernel(const float* gpart, const __nv_bfloat16* qkv, long long stride,
+                                     const float* v_scale, __nv_bfloat16* out, int B, int L, int hq, int hkv, int nsp) {
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (row >= B * L * hq) return;
+  const int head = row % hq, t = row / hq, b = t / L, j = t % L;
+  const int pairs = hkv / 2, pair = head / 16, R = 16 * L;
+  const int r = j * 16 + head % 16;
+  const float* base = gpart + (((long long)b * pairs + pair) * nsp) * R * PSTRIDE + (long long)r * PSTRIDE;
+  const long long sstep = (long long)R * PSTRIDE;
+  float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+  if (lane < nsp) { const float2 ml = *reinterpret_cast<const float2*>(base + lane * sstep); m0 = ml.x; l0 = ml.y; }
+  if (lane + 32 < nsp) { const float2 ml = *reinterpret_cast<const float2*>(base + (lane + 32) * sstep); m1 = ml.x; l1 = ml.y; }
+  float M = fmaxf(m0, m1);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+  const float w0 = exp2f(m0 - M), w1 = exp2f(m1 - M);
+  float lsum = 0.f, ox = 0.f, oy = 0.f;
+  for (int s = 0; s < nsp; s++) {
+    const float w = __shfl_sync(0xffffffffu, s < 32 ? w0 : w1, s & 31);
+    const float l = __shfl_sync(0xffffffffu, s < 32 ? l0 : l1, s & 31);
+    const float2 ov = *reinterpret_cast<const float2*>(base + s * sstep + 4 + 2 * lane);
+    lsum += w * l; ox += w * ov.x; oy += w * ov.y;
+  }
+  const float il = v_scale[0] / lsum;
+  ox *= il; oy *= il;
+  float ss = ox * ox + oy * oy;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+  const float inv = rsqrtf(ss * (1.f / 64.f) + 1e-5f);
+  const __nv_bfloat162 g = *reinterpret_cast<const __nv_bfloat162*>(qkv + (long long)t * stride + (long long)(hq + 2 * hkv) * HD + head * HD + 2 * lane);
+  const float y0 = ox * inv / (1.f + __expf(-__bfloat162float(g.x)));
+  const float y1 = oy * inv / (1.f + __expf(-__bfloat162float(g.y)));
+  *reinterpret_cast<__nv_bfloat162*>(out + (long long)t * hq * HD + head * HD + 2 * lane) = __floats2bfloat162_rn(y0, y1);
 }
 
 template <int L, int RG, int NS, int MINB>
@@ -617,6 +700,60 @@ void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache
     else if (variant == 4) launch_v<8, 4, 6, 2>(p, B, H, 0, stream);
     else launch_v<8, 1, 6, 2>(p, B, H, 0, stream);
   }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <int L, int NS, int MINB>
+static void launch_split(const AttnParams& p, int B, int hkv, cudaStream_t stream) {
+  constexpr int MTH = (8 * L + 15) / 16;
+  const int smem = NS * STAGE_BYTES + 2 * MTH * 16 * HD + 2 * 16 * ROWB + 2 * NS * TK * 4;
+  static int set = 0;
+  if (smem > set) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(attn_split_kernel<L, NS, MINB>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    set = smem;
+  }
+  dim3 grid((unsigned)p.nsp, (unsigned)(hkv / 2), (unsigned)B);
+  attn_split_kernel<L, NS, MINB><<<grid, NTH, smem, stream>>>(p);
+}
+
+// variant: 0 = 3 stages / 4 blocks per SM, 1 = 4 stages / 3 blocks, 2 = 3 stages / 3 blocks
+void attn_split(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table,
+                torch::Tensor kc, torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale,
+                torch::Tensor inv_freq, torch::Tensor out, torch::Tensor gpart, int64_t L, int64_t hq, int64_t hkv,
+                int64_t page, int64_t window, int64_t rope, double sc, int64_t nsp, int64_t variant) {
+  AttnParams p;
+  p.qkv = reinterpret_cast<const __nv_bfloat16*>(qkv.data_ptr());
+  p.qkv_stride = qkv.size(-1);
+  p.seq_lens = seq_lens.data_ptr<int>();
+  p.cache_loc = cache_loc.data_ptr<int64_t>();
+  p.page_table = page_table.data_ptr<int>();
+  p.maxp = (int)page_table.size(1);
+  p.page = (int)page;
+  p.kc = reinterpret_cast<uint8_t*>(kc.data_ptr());
+  p.vc = reinterpret_cast<uint8_t*>(vc.data_ptr());
+  p.k_scale = k_scale.data_ptr<float>();
+  p.v_scale = v_scale.data_ptr<float>();
+  p.inv_freq = inv_freq.data_ptr<float>();
+  p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  p.hq = (int)hq; p.hkv = (int)hkv; p.window = (int)window; p.rope = (int)rope; p.sc = (float)sc;
+  p.nsp = (int)nsp; p.gpart = gpart.data_ptr<float>();
+  const int B = (int)seq_lens.size(0), H = (int)hkv;
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  TORCH_CHECK(L == 1 || L == 8, "L must be 1 or 8");
+  TORCH_CHECK(nsp >= 1 && nsp <= 64, "nsp in [1,64]");
+  if (L == 1) {
+    if (variant == 1) launch_split<1, 4, 3>(p, B, H, stream);
+    else if (variant == 2) launch_split<1, 3, 3>(p, B, H, stream);
+    else launch_split<1, 3, 4>(p, B, H, stream);
+  } else {
+    if (variant == 1) launch_split<8, 4, 3>(p, B, H, stream);
+    else if (variant == 2) launch_split<8, 3, 3>(p, B, H, stream);
+    else launch_split<8, 3, 4>(p, B, H, stream);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  const int rows = B * (int)L * (int)hq;
+  split_combine_kernel<<<(rows + 7) / 8, 256, 0, stream>>>(p.gpart, p.qkv, p.qkv_stride, p.v_scale, p.out, B, (int)L,
+                                                          (int)hq, (int)hkv, (int)nsp);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -694,6 +831,10 @@ void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache
                   torch::Tensor kc, torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale,
                   torch::Tensor inv_freq, torch::Tensor out, int64_t L, int64_t hq, int64_t hkv, int64_t page,
                   int64_t window, int64_t rope, double sc, int64_t variant);
+void attn_split(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table,
+                torch::Tensor kc, torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale,
+                torch::Tensor inv_freq, torch::Tensor out, torch::Tensor gpart, int64_t L, int64_t hq, int64_t hkv,
+                int64_t page, int64_t window, int64_t rope, double sc, int64_t nsp, int64_t variant);
 void fa3_pre(torch::Tensor qkv, torch::Tensor seq_lens, int64_t L, torch::Tensor cache_loc, torch::Tensor kc,
              torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale, torch::Tensor inv_freq,
              torch::Tensor q_out, int64_t hq, int64_t hkv, int64_t rope);
@@ -710,8 +851,8 @@ def _build():
         from torch.utils.cpp_extension import load_inline
         t0 = time.perf_counter()
         _MOD = load_inline(
-            name="attn_decode_v2", cpp_sources=CPP_SRC, cuda_sources=CUDA_SRC,
-            functions=["attn_cluster", "fa3_pre", "fa3_post"],
+            name="attn_decode_v4", cpp_sources=CPP_SRC, cuda_sources=CUDA_SRC,
+            functions=["attn_cluster", "attn_split", "fa3_pre", "fa3_post"],
             extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "-std=c++20",
                                "--expt-relaxed-constexpr"],
             verbose=False)
@@ -778,8 +919,35 @@ def _fa3pre(data):
     return out
 
 
+def _split_cfg(cfg):
+    """Fixed by shape/config only: (kernel variant, number of KV splits). ~3.5 resident CTAs per SM => about one
+    wave of 132*3.5 CTAs over batch x kv-pairs x splits."""
+    B, pairs = cfg["batch"], cfg["num_kv_heads"] // 2
+    key = (cfg["q_len"], 1 if B < 8 else (16 if B < 24 else 32))
+    if key in _SPLIT_TABLE:
+        return _SPLIT_TABLE[key]
+    return 0, max(1, min(64, round(462 / (B * pairs))))
+
+
+def _split(data, variant=None, nsp=None):
+    cfg = data["config"]
+    B, L, hq, hkv = cfg["batch"], cfg["q_len"], cfg["num_q_heads"], cfg["num_kv_heads"]
+    qkv = data["qkv"]
+    if variant is None:
+        variant, nsp = _split_cfg(cfg)
+    out = torch.empty((B, L, hq * 64), dtype=torch.bfloat16, device=qkv.device)
+    gpart = torch.empty((B * (hkv // 2) * nsp * 16 * L * 68,), dtype=torch.float32, device=qkv.device)
+    sc = cfg["qk_scale_factor"] * cfg["sm_scale"] * LOG2E * cfg["kv_scale"]
+    _MOD.attn_split(qkv, data["seq_lens"], data["cache_loc"], data["page_table"], data["k_cache"],
+                    data["v_cache"], data["k_scale"], data["v_scale"], _inv_freq(cfg["rope_theta"], qkv.device),
+                    out, gpart, L, hq, hkv, cfg["page_size"], cfg["window"], 1 if cfg["rope_theta"] else 0, sc,
+                    nsp, variant)
+    return out
+
+
+_SPLIT_TABLE = {}   # (q_len, batch bucket) -> (variant, nsp); filled from the diag sweep
 CL_VARIANTS = {"cluster": 0, "clpad": 1, "cldeep": 2, "clrg2": 3, "clrg4": 4}
-ROUTES = {"base": _baseline, "fa3pre": _fa3pre}
+ROUTES = {"base": _baseline, "fa3pre": _fa3pre, "split": _split}
 for _n, _v in CL_VARIANTS.items():
     ROUTES[_n] = (lambda v: (lambda data: _cluster(data, v)))(_v)
 CUSTOM = [r for r in ROUTES if r != "base"]
@@ -1072,6 +1240,22 @@ def _autotune():
     print(f"[tune] done in {time.perf_counter() - t0:.1f}s", flush=True)
 
 
+def _split_diag():
+    """TUNE_DIAG-only: time split-KV (variant, nsp) candidates on the scored full shapes. Never affects routing."""
+    for B, L in ((16, 1), (32, 1), (16, 8), (32, 8)):
+        d = _make(seed=7, batch=B, ctx=80000, layer="full", L=L)
+        res = {"base": _time_graph(lambda: _baseline(d)), "fa3pre": _time_graph(lambda: _fa3pre(d))}
+        for v in (0, 1, 2):
+            for nsp in ((14, 28, 56) if B == 32 else (28, 56)) if L == 1 else ((14, 28) if B == 32 else (28, 56)):
+                try:
+                    res[f"v{v}n{nsp}"] = _time_graph(lambda: _split(d, v, nsp))
+                except Exception as e:  # noqa: BLE001
+                    print("[tune] EXC", v, nsp, repr(e)[:200], flush=True)
+        print(f"[tune] f B{B} L{L} " + " ".join(f"{k}={v:.1f}" for k, v in res.items()), flush=True)
+        d = None
+        torch.cuda.empty_cache()
+
+
 _FLUSH = None
 
 
@@ -1227,7 +1411,9 @@ if torch.cuda.is_available():
             _selftest()
             print("[route] fixed table:", {k: (v if v == "base" or _OK[(v, k[0])] else "fallback")
                                            for k, v in _BEST.items()}, flush=True)
-        if _MOD is not None and SELFTEST and (PROFILE or TUNE_DIAG):
+        if _MOD is not None and SELFTEST and TUNE_DIAG:
+            _split_diag()
+        if _MOD is not None and SELFTEST and PROFILE:
             _autotune()
         if PROFILE:
             _sweep()
