@@ -1451,10 +1451,12 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
         if (!prog) __nanosleep(20);
       }
     } else if (!RG && lane == 0 && DBG != 6) {
+      constexpr bool STREAM = DBG == 5 || DBG == 7 || DBG == 8;   // 7/8: producer only (pure weight stream)
       // DBG 5: consumers never wait for weights (ungated); the producer only waits for its own previous copy into
       // a slot, so it streams at the HBM rate. DBG 6: no producer at all. Both timing-only (garbage data).
       uint64_t pol;
-      asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+      if (DBG == 8) asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;\n" : "=l"(pol));
+      else asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
       int slot = 0, nst = 0;
       uint32_t ph = 0;
       long long pw = 0;
@@ -1465,7 +1467,7 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
         const uint8_t* src = p.W + ((size_t)e * (MODE == 1 ? 64 : 32) + (size_t)tile * NSUB) * (64 * 4608);
         for (int s = s0; s < s1; ++s) {
           const long long t0 = DBG == 4 ? clock64() : 0;
-          if (DBG == 5) {
+          if (STREAM) {
             if (nst >= SW) mbar_wait(su32(wfull + slot), ph ^ 1);
           } else {
             mbar_wait(su32(wempty + slot), ph ^ 1);
@@ -1489,7 +1491,7 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
         }
         u += s1 - s0;
       }
-      if (DBG == 5) {   // drain: never exit with bulk copies still landing in smem
+      if (STREAM) {   // drain: never exit with bulk copies still landing in smem
         for (int i = max(0, nst - SW); i < nst; ++i) mbar_wait(su32(wfull + i % SW), (i / SW) & 1);
       }
       if (DBG == 4) {
@@ -1498,6 +1500,8 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
         atomicAdd(dbg + 161, (unsigned long long)nst);
       }
     }
+  } else if (DBG >= 7) {
+    // producer-only stream probe: no activation gather, no consumers
   } else if (warp < 4) {
     // ---------------- activation producers: gather token rows, 128 K per stage ----------------
     const int xt = tid - 32;
@@ -1877,13 +1881,12 @@ std::vector<int64_t> wg_attrs_t() {
 // 5 = consumers ungated (HBM streams), 6 = ungated + no HBM (pure consumer compute); DBG variants are timing-only.
 #define WG_CFGS(X)                            \
   X(111, 16, 4, 1, 0, 2, 2, 1, 0, 1, 0)       \
-  X(121, 16, 4, 1, 0, 2, 2, 1, 1, 1, 1)       \
-  X(122, 16, 4, 1, 0, 2, 2, 1, 1, 1, 2)       \
-  X(113, 16, 4, 1, 4, 2, 2, 1, 0, 1, 0)       \
   X(116, 16, 4, 1, 5, 2, 2, 1, 0, 1, 0)       \
   X(117, 16, 4, 1, 6, 2, 2, 1, 0, 1, 0)       \
-  X(124, 16, 4, 1, 4, 2, 2, 1, 1, 1, 1)       \
-  X(125, 16, 4, 1, 4, 2, 2, 1, 1, 1, 2)
+  X(131, 16, 4, 1, 5, 2, 2, 1, 1, 1, 0)       \
+  X(132, 16, 4, 1, 7, 2, 2, 1, 0, 1, 0)       \
+  X(133, 16, 4, 1, 7, 2, 2, 1, 1, 1, 0)       \
+  X(134, 16, 4, 1, 8, 2, 2, 1, 1, 1, 0)
 
 void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
             torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start, torch::Tensor wsp,
@@ -1943,10 +1946,10 @@ void moe_xperm(torch::Tensor x, torch::Tensor y);
 std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg);
 """
 
-WG_CFGS = {111: (16, 1, 4, 2, 0), 121: (16, 1, 4, 2, 1), 122: (16, 1, 4, 2, 1)}   # id -> (NT, PK, CW, AM, RING)
-WG_DBG = {113: (16, 1, 4, 2, 0), 116: (16, 1, 4, 2, 0), 117: (16, 1, 4, 2, 0),
-          124: (16, 1, 4, 2, 1), 125: (16, 1, 4, 2, 1)}   # timing-only variants (wrong output by design), never routed
-WG_INSTR = (113, 124, 125)   # DBG 4 clock64 buckets
+WG_CFGS = {111: (16, 1, 4, 2, 0)}   # D1: RG 121/122 (1, 1 / RG 1, 2) were 25-30% slower; not compiled   # id -> (NT, PK, CW, AM, RING)
+WG_DBG = {116: (16, 1, 4, 2, 0), 117: (16, 1, 4, 2, 0),
+          131: (16, 1, 4, 2, 1), 132: (16, 1, 4, 2, 0), 133: (16, 1, 4, 2, 1), 134: (16, 1, 4, 2, 1)}   # timing-only variants (wrong output by design), never routed
+WG_INSTR = ()   # DBG 4 clock64 buckets
 WG_RG = {121: 1, 122: 2, 124: 1, 125: 2}   # W release groups (4 barrier sets) -- match C++ WG_CFGS
 WG_CT = {c: 512 for c in list(WG_CFGS) + list(WG_DBG)}   # cfg -> contiguous tile rows (packing variant)
 
