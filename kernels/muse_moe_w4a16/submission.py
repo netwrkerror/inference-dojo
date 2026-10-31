@@ -30,7 +30,7 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_nvfp4_la
 
 from nvfp4 import dequantize
 
-PROFILE = False  # diagnostics in prepare(); must be False in anything submitted
+PROFILE = True  # diagnostics in prepare(); must be False in anything submitted
 # custom config per bs (scored shapes); other bs use _pick_cfg. Fallback when the custom path
 # is unavailable: SGLang Marlin, with block_size_m=16 at bs >= 128 (check 1 sweep).
 ROUTE = {1: 111, 8: 111, 16: 111, 32: 111, 128: 111, 256: 111}
@@ -845,9 +845,11 @@ def prepare(weights):
         t1 = time.time()
         from torch.utils.cpp_extension import load_inline
         state["ext"] = load_inline(
-            name="moe_w4a16_v6", cpp_sources=CPP_DECL,
-            cuda_sources=CUDA_SRC + WG_HEAD + _wgmma_decls(tuple(range(8, 129, 8))) + _wgmma_ss_decls(tuple(range(8, 129, 8))) + WG_BODY,
-            functions=["moe_gemm", "moe_finalize", "moe_attrs", "moe_wg", "moe_wg_attrs", "moe_xperm"],
+            name="moe_w4a16_v8" + ("p" if PROFILE else ""), cpp_sources=CPP_DECL + (UB_DECL if PROFILE else ""),
+            cuda_sources=CUDA_SRC + WG_HEAD + _wgmma_decls(tuple(range(8, 129, 8))) + _wgmma_ss_decls(tuple(range(8, 129, 8))) + WG_BODY
+            + (UB_SRC if PROFILE else ""),
+            functions=["moe_gemm", "moe_finalize", "moe_attrs", "moe_wg", "moe_wg_attrs", "moe_xperm"]
+            + (["moe_ub", "moe_ub_attrs"] if PROFILE else []),
             extra_cuda_cflags=["-O3", "-std=c++20", "-gencode=arch=compute_90a,code=sm_90a", "-lineinfo"]
             + (["-Xptxas=-v"] if PROFILE else []),
             verbose=PROFILE)
@@ -874,6 +876,10 @@ def prepare(weights):
                for m in (1, 16, 32, 8, 128, 256)}
     print(f"[prep] custom_ok={state['custom_ok']} shipped={shipped}", flush=True)
     if PROFILE:
+        try:
+            _ub(state)
+        except Exception as exc:  # noqa: BLE001
+            print("[prep] ub failed:", str(exc)[:3000], flush=True)
         try:
             _sweep(weights, state)
         except Exception as exc:  # noqa: BLE001
@@ -1927,3 +1933,271 @@ def _wg_fn(data, state, cfg, stop=3):
 for _c, (_nt, _pk, _cw, _am, _ring) in list(WG_CFGS.items()) + list(WG_DBG.items()):
     CFG_MAX_M[_c] = _wg_max_m(_nt, _cw, _am, _ring)
 VAL_CFGS = [10] + list(WG_CFGS)
+
+
+# ----------------------------------------------------------------------------------------
+# v8 PROFILE-only microbenchmark: the consumer loop alone (weights + X resident in smem, no HBM, no X gather).
+# One "unit" = one 18 KB W stage = 32 m16 tiles x k64 (v5: 16 warps x MW2 x 1 k64 block). Variants change how the
+# 32 tile-blocks of a unit are split over warps: NW warps x MW tiles x IL k64 blocks (IL separate accumulator sets).
+# RING 1 = v5's W (6) / X (48) mbarrier rings, re-armed by two idle lanes (gating only, no data movement).
+# ----------------------------------------------------------------------------------------
+UB_DECL = r"""
+std::vector<double> moe_ub(int64_t id, torch::Tensor src, torch::Tensor out, torch::Tensor clk, int64_t nit, int64_t nb8);
+std::vector<int64_t> moe_ub_attrs(int64_t id);
+"""
+
+UB_SRC = r"""
+namespace ub {
+using namespace wg;
+constexpr int USW = 6, USX = 48, UXST = 2048, USMEM = USW * WST + USX * UXST;
+
+DEVI unsigned long long gtimer() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
+
+template <int NW, int MW, int IL, int DQ, int RING>
+__global__ void __launch_bounds__(128 + NW * 32, 1) ub_kernel(const uint8_t* __restrict__ src, float* __restrict__ out,
+                                                              long long* __restrict__ clk, int nit, int nb8) {
+  constexpr int NTH = 128 + NW * 32, NA = 8, TPK = NW * MW;   // TPK: m16 tiles per k64 block in a unit
+  static_assert(NW * MW * IL == 32, "a unit is 32 tile-blocks");
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint8_t* sw = smem;
+  uint8_t* sx = smem + USW * WST;
+  uint64_t* wfull = reinterpret_cast<uint64_t*>(smem + USMEM);
+  uint64_t* wempty = wfull + USW;
+  uint64_t* xfull = wempty + USW;
+  uint64_t* xempty = xfull + USX;
+  unsigned long long* s_t = reinterpret_cast<unsigned long long*>(xempty + USX);
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  for (int i = tid; i < USMEM / 16; i += NTH) reinterpret_cast<uint4*>(smem)[i] = reinterpret_cast<const uint4*>(src)[i];
+  if (tid == 0) {
+    for (int s = 0; s < USW; ++s) { mbar_init(su32(wfull + s), 1); mbar_init(su32(wempty + s), NW); }
+    for (int s = 0; s < USX; ++s) { mbar_init(su32(xfull + s), 1); mbar_init(su32(xempty + s), NW); }
+    s_t[0] = ~0ull; s_t[1] = 0; s_t[2] = ~0ull; s_t[3] = 0; s_t[4] = 0;
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  if (warp < 4) {
+    if (RING && lane == 0 && warp < 2) {   // re-armers: warp 0 = W ring (1 per unit), warp 1 = X ring (IL per unit)
+      const int S = warp == 0 ? USW : USX, n = warp == 0 ? nit : nit * IL;
+      uint64_t* full = warp == 0 ? wfull : xfull;
+      uint64_t* empty = warp == 0 ? wempty : xempty;
+      int slot = 0;
+      uint32_t ph = 0;
+      for (int b = 0; b < n; ++b) {
+        mbar_wait(su32(empty + slot), ph ^ 1);
+        mbar_arrive(su32(full + slot));
+        if (++slot == S) { slot = 0; ph ^= 1; }
+      }
+    }
+    return;
+  }
+  const int wq = warp - 4;
+  float acc[IL][MW][NA];
+#pragma unroll
+  for (int l = 0; l < IL; ++l)
+#pragma unroll
+    for (int m = 0; m < MW; ++m)
+#pragma unroll
+      for (int i = 0; i < NA; ++i) acc[l][m][i] = 0.f;
+  uint4 qn[IL][MW];
+  uint32_t sn[IL][MW];
+  int lslot = 0, rslot = 0, xslot = 0;
+  uint32_t lph = 0, xph = 0;
+  auto load = [&]() {
+    if (RING) mbar_wait(su32(wfull + lslot), lph);
+#pragma unroll
+    for (int l = 0; l < IL; ++l)
+#pragma unroll
+      for (int m = 0; m < MW; ++m) {
+        const uint8_t* blk = sw + lslot * WST + (l * TPK + wq * MW + m) * 576;
+        qn[l][m] = *reinterpret_cast<const uint4*>(blk + lane * 16);
+        sn[l][m] = *reinterpret_cast<const uint16_t*>(blk + 512 + lane * 2);
+      }
+    if (++lslot == USW) { lslot = 0; lph ^= 1; }
+  };
+  __syncwarp();
+  const unsigned long long t0 = clock64(), g0 = gtimer();
+  load();
+  for (int it = 0; it < nit; ++it) {
+    uint4 q[IL][MW];
+    uint32_t s2[IL][MW];
+#pragma unroll
+    for (int l = 0; l < IL; ++l)
+#pragma unroll
+      for (int m = 0; m < MW; ++m) { q[l][m] = qn[l][m]; s2[l][m] = sn[l][m]; }
+    __syncwarp();
+    if (RING && lane == 0) mbar_arrive(su32(wempty + rslot));
+    if (++rslot == USW) rslot = 0;
+    if (it + 1 < nit) load();
+    uint32_t xbs[IL];
+#pragma unroll
+    for (int l = 0; l < IL; ++l) {
+      if (RING) mbar_wait(su32(xfull + xslot), xph);
+      xbs[l] = su32(sx + xslot * UXST);
+      if (++xslot == USX) { xslot = 0; xph ^= 1; }
+    }
+    uint32_t a[IL][MW][4][4];
+#pragma unroll
+    for (int l = 0; l < IL; ++l)
+#pragma unroll
+      for (int m = 0; m < MW; ++m) {
+        const uint32_t v = ((__byte_perm(s2[l][m], 0u, 0x0100) << 4) & 0x07F007F0u) + 0x77007700u;
+        const uint32_t sg = __byte_perm(v, 0u, 0x1010), sg8 = __byte_perm(v, 0u, 0x3232);
+        const uint32_t w4[4] = {q[l][m].x, q[l][m].y, q[l][m].z, q[l][m].w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const uint32_t w = w4[i];
+          if (DQ) {
+            a[l][m][i][0] = bmul2(w & 0x81C081C0u, sg);
+            a[l][m][i][1] = bmul2((w << 3) & 0x81C081C0u, sg8);
+            a[l][m][i][2] = bmul2(((w << 6) & 0x01C001C0u) | ((w << 2) & 0x80008000u), sg);
+            a[l][m][i][3] = bmul2(((w >> 3) & 0x01C001C0u) | ((w << 1) & 0x80008000u), sg8);
+          } else {   // minimal: one LOP per fragment register (finite bf16)
+            a[l][m][i][0] = w & 0x3F7F3F7Fu;
+            a[l][m][i][1] = (w ^ sg) & 0x3F7F3F7Fu;
+            a[l][m][i][2] = (w ^ sg8) & 0x3F7F3F7Fu;
+            a[l][m][i][3] = (w ^ v) & 0x3F7F3F7Fu;
+          }
+        }
+      }
+#pragma unroll
+    for (int l = 0; l < IL; ++l) {
+      const uint32_t xa = xbs[l] + (lane >> 3) * 128 + (lane & 7) * 16;
+#pragma unroll
+      for (int n = 0; n < 2; ++n) {
+        if (n < nb8) {
+          uint32_t r0, r1, r2, r3, r4, r5, r6, r7;
+          ldsm4(xa + n * 1024, r0, r1, r2, r3);
+          ldsm4(xa + n * 1024 + 512, r4, r5, r6, r7);
+#pragma unroll
+          for (int m = 0; m < MW; ++m) {
+            float* c = acc[l][m] + n * 4;
+            mma16816(c, a[l][m][0], r0, r1);
+            mma16816(c, a[l][m][1], r2, r3);
+            mma16816(c, a[l][m][2], r4, r5);
+            mma16816(c, a[l][m][3], r6, r7);
+          }
+        }
+      }
+    }
+    __syncwarp();
+    if (RING && lane == 0) {
+      int xs = xslot;
+#pragma unroll
+      for (int l = 0; l < IL; ++l) { xs = xs == 0 ? USX - 1 : xs - 1; mbar_arrive(su32(xempty + xs)); }
+    }
+  }
+  float sum = 0.f;
+#pragma unroll
+  for (int l = 0; l < IL; ++l)
+#pragma unroll
+    for (int m = 0; m < MW; ++m)
+#pragma unroll
+      for (int i = 0; i < NA; ++i) sum += acc[l][m][i];
+  const unsigned long long t1 = clock64(), g1 = gtimer();
+  out[(size_t)blockIdx.x * NTH + tid] = sum;
+  if (lane == 0) {
+    atomicMin(&s_t[0], t0); atomicMax(&s_t[1], t1); atomicMin(&s_t[2], g0); atomicMax(&s_t[3], g1);
+    atomicAdd(&s_t[4], t1 - t0);
+  }
+  asm volatile("bar.sync 1, %0;\n" :: "n"(NW * 32) : "memory");
+  if (wq == 0 && lane == 0) {
+    clk[blockIdx.x * 4 + 0] = (long long)(s_t[1] - s_t[0]);
+    clk[blockIdx.x * 4 + 1] = (long long)(s_t[3] - s_t[2]);
+    clk[blockIdx.x * 4 + 2] = (long long)(s_t[4] / NW);
+    clk[blockIdx.x * 4 + 3] = 0;
+  }
+}
+
+template <int NW, int MW, int IL, int DQ, int RING>
+void ub_launch(const uint8_t* src, float* out, long long* clk, int nit, int nb8, cudaStream_t st) {
+  auto kern = ub_kernel<NW, MW, IL, DQ, RING>;
+  C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, 232448));
+  const int nsm = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  kern<<<nsm, 128 + NW * 32, USMEM + 1024, st>>>(src, out, clk, nit, nb8);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+template <int NW, int MW, int IL, int DQ, int RING>
+std::vector<int64_t> ub_attrs_t() {
+  cudaFuncAttributes a;
+  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, ub_kernel<NW, MW, IL, DQ, RING>));
+  return {(int64_t)a.numRegs, (int64_t)a.localSizeBytes};
+}
+}  // namespace ub
+
+// id, NW (consumer warps), MW (m16 tiles/warp), IL (k64 blocks in flight per warp, own accumulators), DQ, RING
+#define UB_CFGS(X)       \
+  X(1, 16, 2, 1, 1, 1)   \
+  X(2, 16, 2, 1, 1, 0)   \
+  X(3, 16, 2, 1, 0, 0)   \
+  X(4, 8, 4, 1, 1, 1)    \
+  X(5, 8, 2, 2, 1, 1)    \
+  X(6, 4, 4, 2, 1, 1)    \
+  X(7, 8, 4, 1, 0, 0)    \
+  X(8, 16, 1, 2, 1, 1)   \
+  X(9, 8, 4, 1, 1, 0)    \
+  X(10, 8, 2, 2, 1, 0)   \
+  X(11, 4, 8, 1, 1, 1)   \
+  X(12, 4, 4, 2, 0, 0)
+
+std::vector<double> moe_ub(int64_t id, torch::Tensor src, torch::Tensor out, torch::Tensor clk, int64_t nit, int64_t nb8) {
+  cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const uint8_t* s = reinterpret_cast<const uint8_t*>(src.data_ptr());
+  float* o = out.data_ptr<float>();
+  long long* c = reinterpret_cast<long long*>(clk.data_ptr());
+  switch ((int)id) {
+#define UB_LAUNCH(i, ...) case i: ub::ub_launch<__VA_ARGS__>(s, o, c, (int)nit, (int)nb8, st); return {};
+    UB_CFGS(UB_LAUNCH)
+#undef UB_LAUNCH
+    default: TORCH_CHECK(false, "moe_ub: bad id ", id);
+  }
+  return {};
+}
+std::vector<int64_t> moe_ub_attrs(int64_t id) {
+  switch ((int)id) {
+#define UB_ATTRS(i, ...) case i: return ub::ub_attrs_t<__VA_ARGS__>();
+    UB_CFGS(UB_ATTRS)
+#undef UB_ATTRS
+    default: TORCH_CHECK(false, "moe_ub_attrs: bad id ", id);
+  }
+  return {};
+}
+"""
+UB_IDS = {1: "v5 W16 MW2 IL1 gated", 2: "v5 ungated", 3: "v5 ungated min-dq", 4: "W8 MW4 IL1 gated",
+          5: "W8 MW2 IL2 gated", 6: "W4 MW4 IL2 gated", 7: "W8 MW4 IL1 ungated min-dq", 8: "W16 MW1 IL2 gated",
+          9: "W8 MW4 IL1 ungated", 10: "W8 MW2 IL2 ungated", 11: "W4 MW8 IL1 gated", 12: "W4 MW4 IL2 ungated min-dq"}
+
+
+def _ub(state):
+    """PROFILE only: consumer-loop microbenchmark (smem-resident data, 1 CTA/SM on every SM)."""
+    ext = state["ext"]
+    g = torch.Generator(device="cuda").manual_seed(8)
+    nw = 6 * 18432
+    src = torch.randint(0, 256, (nw + 48 * 2048,), dtype=torch.uint8, device="cuda", generator=g)
+    w = src[:nw].view(-1, 576)
+    w[:, 512:] = torch.randint(0x30, 0x40, (w.shape[0], 64), dtype=torch.uint8, device="cuda", generator=g)
+    xs = (torch.randn(48 * 1024, device="cuda", generator=g) * 0.5).to(torch.bfloat16)
+    src[nw:] = xs.view(torch.uint8)
+    nsm = torch.cuda.get_device_properties(0).multi_processor_count
+    out = torch.zeros(nsm * 640, dtype=torch.float32, device="cuda")
+    clk = torch.zeros(nsm * 4, dtype=torch.int64, device="cuda")
+    nit = 256
+    print(f"[ub] nit={nit} units/CTA, {nsm} CTAs; clk/unit = SM clk per 32 tile-blocks (v5 full-kernel DBG6 ~0.79 us/unit)", flush=True)
+    for i, name in UB_IDS.items():
+        regs, loc = ext.moe_ub_attrs(i)
+        row = []
+        for nb8 in (1, 2):
+            ext.moe_ub(i, src, out, clk, nit, nb8)
+            torch.cuda.synchronize()
+            r = []
+            for _ in range(3):
+                ext.moe_ub(i, src, out, clk, nit, nb8)
+                torch.cuda.synchronize()
+                c = clk.view(nsm, 4).double()
+                r.append((c[:, 0].median().item(), c[:, 1].median().item(), c[:, 2].median().item(),
+                          c[:, 0].max().item()))
+            r.sort()
+            span, ns, wspan, smax = r[1]
+            row.append(f"nb8={nb8}: {span / nit:.0f} clk/unit (warp {wspan / nit:.0f}, maxCTA {smax / nit:.0f}) "
+                       f"{ns / nit:.1f} ns/unit {span / max(ns, 1):.2f} GHz")
+        ok = bool(torch.isfinite(out).all().item())
+        print(f"[ub] {i:2d} {name:26s} regs={regs} local={loc} finite={ok} | " + " | ".join(row), flush=True)
