@@ -845,7 +845,7 @@ def prepare(weights):
         t1 = time.time()
         from torch.utils.cpp_extension import load_inline
         state["ext"] = load_inline(
-            name="moe_w4a16_v6", cpp_sources=CPP_DECL,
+            name="moe_w4a16_v9", cpp_sources=CPP_DECL,
             cuda_sources=CUDA_SRC + WG_HEAD + _wgmma_decls(tuple(range(8, 129, 8))) + _wgmma_ss_decls(tuple(range(8, 129, 8))) + WG_BODY,
             functions=["moe_gemm", "moe_finalize", "moe_attrs", "moe_wg", "moe_wg_attrs", "moe_xperm"],
             extra_cuda_cflags=["-O3", "-std=c++20", "-gencode=arch=compute_90a,code=sm_90a", "-lineinfo"]
@@ -1157,6 +1157,12 @@ DEVI bool mbar_try(uint32_t a, uint32_t par) {
   return ok != 0;
 }
 DEVI void mbar_wait(uint32_t a, uint32_t par) { while (!mbar_try(a, par)) {} }
+DEVI bool mbar_test(uint32_t a, uint32_t par) {   // non-blocking probe (acquire on success)
+  uint32_t ok;
+  asm volatile("{\n.reg .pred p;\nmbarrier.test_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
+               : "=r"(ok) : "r"(a), "r"(par) : "memory");
+  return ok != 0;
+}
 DEVI void bulk_g2s_ef(uint32_t dst, const void* src, uint32_t bytes, uint32_t mbar, uint64_t pol) {
   asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n"
                :: "r"(dst), "l"(src), "r"(bytes), "r"(mbar), "l"(pol) : "memory");
@@ -1311,8 +1317,10 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   unsigned* s_bits = reinterpret_cast<unsigned*>(s_list + npairs);
 
   if (tid == 0) {
-    for (int s = 0; s < SW; ++s) { mbar_init(su32(wfull + s), 1); mbar_init(su32(wempty + s), NCW); }
-    for (int s = 0; s < SX; ++s) { mbar_init(su32(xfull + s), 96); mbar_init(su32(xempty + s), NCW); }
+    // v9: mma.sync consumers release with every lane arriving (no __syncwarp), so "empty" counts threads
+    constexpr uint32_t ECNT = AM == 2 ? NCW * 32 : NCW;
+    for (int s = 0; s < SW; ++s) { mbar_init(su32(wfull + s), 1); mbar_init(su32(wempty + s), ECNT); }
+    for (int s = 0; s < SX; ++s) { mbar_init(su32(xfull + s), 96); mbar_init(su32(xempty + s), ECNT); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   // ---- per-CTA deterministic sort of local (token, slot) pairs by expert, token order (as v2) ----
@@ -1507,20 +1515,17 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
 #pragma unroll
           for (int m = 0; m < MW; ++m) { q[m] = qn[m]; s2[m] = sn[m]; }
           int kn = kk + 1;
-          if (kn == KBS) {
+          if (kn == KBS) {   // W stage fully copied to registers: every lane releases its own reads
             kn = 0;
-            __syncwarp();
-            if (lane == 0) mbar_arrive(su32(wempty + wslot));
+            mbar_arrive(su32(wempty + wslot));
             if (++wslot == SW) { wslot = 0; wph ^= 1; }
           }
-          if (bi + 1 < nblk_seg) {
-            if (kn == 0) mbar_wait(su32(wfull + wslot), wph);
-            load_codes(kn);
-          }
+          // v9 split-phase wait: probe the next W stage and this X stage now, dequantize (independent of both),
+          // and block only if a probe failed, so the barrier latency overlaps the dequant.
+          const bool more = bi + 1 < nblk_seg;
+          const bool wok = !(more && kn == 0) || mbar_test(su32(wfull + wslot), wph);
+          const bool xok = mbar_test(su32(xfull + xslot), xph);
           ts(0);
-          mbar_wait(su32(xfull + xslot), xph);
-          const uint32_t xb = su32(sx + xslot * XST);
-          ts(1);
           uint32_t a[MW][4][4];
 #pragma unroll
           for (int m = 0; m < MW; ++m) {
@@ -1536,6 +1541,13 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
               a[m][i][3] = bmul2(((w >> 3) & 0x01C001C0u) | ((w << 1) & 0x80008000u), sg8);
             }
           }
+          if (more) {
+            if (!wok) mbar_wait(su32(wfull + wslot), wph);
+            load_codes(kn);
+          }
+          if (!xok) mbar_wait(su32(xfull + xslot), xph);
+          const uint32_t xb = su32(sx + xslot * XST);
+          ts(1);
           ts(4);
           const uint32_t xa = xb + (lane >> 3) * 128 + (lane & 7) * 16;
 #pragma unroll
@@ -1555,8 +1567,7 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
               }
             }
           }
-          __syncwarp();
-          if (lane == 0) mbar_arrive(su32(xempty + xslot));
+          mbar_arrive(su32(xempty + xslot));   // every lane, after its own LDSMs
           if (++xslot == SX) { xslot = 0; xph ^= 1; }
           ts(5);
           ++nblk;
