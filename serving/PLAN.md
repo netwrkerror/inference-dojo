@@ -82,6 +82,18 @@ The target model then (almost) never runs a 1-token decode.
   experts (models/muse_spark.py:861-874), so nothing runs beside our persistent kernel inside a layer.
 
 ### (b) Fused sliding-window attention, verify (attn v4 routes)
+**Port source (user, 2026-10-31):** the port uses the **stride-safe attention code from `dfd2a29`** (branch
+`feat/attn-stride`, merged into `serving` at `b017119`; on this branch it is
+`kernels/muse_attention_decode/submission.py`), not the scored `submission_v4.py` on `main`. `dfd2a29` = v4 (`fa30c95`)
+plus:
+- a page-table row-stride argument (`page_table.stride(0)`) for the cluster and split kernels;
+- a metadata-only layout guard that sends any unsupported layout to stock SGLang (non-int32 table, column stride ≠ 1,
+  non-contiguous caches, etc.).
+
+Same routes. Check `2a2d71854b484e51` 1.3143x vs v4's 1.3146x: no timing change. Its import-time self-test passes
+sliced `[:B, :n]` / `[:B]` tables and falls back on `[:, ::2]` / int64. **`main` stays the scored kernel record**; this
+code is not submitted or PR'd.
+
 - **Stock path:** `MuseSpark1xAttention.gated_attention` (models/muse_spark.py:452-483): FusedQKNorm (+RoPE) →
   `self.attn(...)` (:482) → RadixAttention → `FlashAttentionBackend.forward_extend` for TARGET_VERIFY (:1390,
   verify branch ~:1505) / `forward_decode` (:1958) → FA3 → `_fused_o_norm_gate` (:483).
