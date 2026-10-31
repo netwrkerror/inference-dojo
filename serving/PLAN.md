@@ -397,7 +397,11 @@ unreadable here). Relevant quotes from `GET /serving` `rules.summary`:
 - "nothing below stock's precision: ..."
 
 **Finding:** nothing addresses server launch arguments or memory-pool defaults, either way.
-- Mechanically, a default in `python/sglang/srt/server_args.py` is inside the allowed prefix and file types.
+- Mechanically, the setting is declared in `python/sglang/srt/arg_groups/fields/schedule.py:146` (`Optional[float]`).
+  SGLang already sets it per model in `python/sglang/srt/arg_groups/model_overrides/` (e.g. `deepseek_v4.py:48` and
+  `inkling.py:42` set 0.1). So a Muse-specific override would follow an existing upstream pattern, and it is inside
+  the allowed prefix and file types. There is no Muse Spark override at a55ab7d5 (only `muse_glimmer.py`, which
+  overrides the FP4 GEMM runner).
 - The ratio sizes the sliding-window KV *pool*; it does not change the 2,048-token window.
 - But it is not explicitly allowed. We don't know whether the judge passes its own launch args, which would override a
   changed default. And a memory knob tuned to the benchmark's concurrency may read as tuning to the benchmark rather
