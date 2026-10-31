@@ -1954,7 +1954,7 @@ constexpr int NW = 16, MW = 2, NA = 8, NTH = 128 + NW * 32;
 // ALL: every lane arrives on "empty" (count NW*32), no __syncwarp. NAMED: W "empty" via named barriers 2..7.
 // XE: release X right after the LDSMs (before MMAs). CONS: all arrives + waits at one point per unit.
 // POLL: no gating; 2 lanes spin on try_wait until the consumers finish.
-enum { WG_ = 1, XG_ = 2, NB_ = 4, HC_ = 8, HP_ = 16, ALL_ = 32, NAMED_ = 64, XE_ = 128, CONS_ = 256, POLL_ = 512, NOSW_ = 1024, NOWAIT_ = 2048 };
+enum { WG_ = 1, XG_ = 2, NB_ = 4, HC_ = 8, HP_ = 16, ALL_ = 32, NAMED_ = 64, XE_ = 128, CONS_ = 256, POLL_ = 512, NOSW_ = 1024, NOWAIT_ = 2048, EARLY_ = 4096, TW_ = 8192, DQF_ = 16384 };
 DEVI unsigned long long gtimer() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
 DEVI bool mbar_try_h(uint32_t a, uint32_t par) {
   uint32_t ok;
@@ -1965,6 +1965,12 @@ DEVI bool mbar_try_h(uint32_t a, uint32_t par) {
 template <bool H> DEVI void waitp(uint32_t a, uint32_t par) {
   if (H) { while (!mbar_try_h(a, par)) {} } else { while (!mbar_try(a, par)) {} }
 }
+DEVI bool mbar_test(uint32_t a, uint32_t par) {   // non-blocking probe
+  uint32_t ok;
+  asm volatile("{\n.reg .pred p;\nmbarrier.test_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
+               : "=r"(ok) : "r"(a), "r"(par) : "memory");
+  return ok != 0;
+}
 DEVI void nbar_arrive(int id, int n) { asm volatile("bar.arrive %0, %1;\n" :: "r"(id), "r"(n) : "memory"); }
 DEVI void nbar_sync(int id, int n) { asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(n) : "memory"); }
 
@@ -1973,10 +1979,11 @@ __global__ void __launch_bounds__(NTH, 1) ub9_kernel(const uint8_t* __restrict__
                                                      long long* __restrict__ clk, int nit, int nb8) {
   constexpr bool WG = F & WG_, XG = F & XG_, NB = F & NB_, HC = F & HC_, HP = F & HP_, ALL = F & ALL_,
                  NAMED = F & NAMED_, XE = F & XE_, CONS = F & CONS_, POLL = F & POLL_,
-                 NOSW = F & NOSW_, NOWAIT = F & NOWAIT_;
+                 NOSW = F & NOSW_, NOWAIT = F & NOWAIT_, EARLY = F & EARLY_, TW = F & TW_, DQF = F & DQF_;
   constexpr bool IW = WG || NB, IX = XG || NB;   // barrier instructions present in the consumer loop
   constexpr uint32_t ECNT = ALL ? NW * 32 : NW;
   static_assert(!NOWAIT || NB, "NOWAIT only without gating");
+  static_assert(!EARLY || (!CONS && !XE && !NAMED && !NOWAIT), "EARLY wired alone");
   constexpr int NNB = (NW + 1) * 32;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sw = smem;
@@ -2042,8 +2049,8 @@ __global__ void __launch_bounds__(NTH, 1) ub9_kernel(const uint8_t* __restrict__
   uint32_t lph = 0, xph = 0;
   auto cwait = [&](uint64_t* b, uint32_t par) { if (NOWAIT) {} else if (NB) waitp<false>(su32(b), 1u); else waitp<HC>(su32(b), par); };
   auto rel = [&](uint64_t* b) { if (ALL || lane == 0) mbar_arrive(su32(b)); };   // caller does __syncwarp when !ALL
-  auto load = [&]() {
-    if (IW) cwait(wfull + lslot, lph);
+  auto load = [&](bool dw) {
+    if (IW && dw) cwait(wfull + lslot, lph);
 #pragma unroll
     for (int m = 0; m < MW; ++m) {
       const uint8_t* blk = sw + lslot * WST + (wq * MW + m) * 576;
@@ -2059,32 +2066,14 @@ __global__ void __launch_bounds__(NTH, 1) ub9_kernel(const uint8_t* __restrict__
   };
   __syncwarp();
   const unsigned long long t0 = clock64(), g0 = gtimer();
-  load();
+  load(true);
   for (int it = 0; it < nit; ++it) {
     uint4 q[MW];
     uint32_t s2[MW];
 #pragma unroll
     for (int m = 0; m < MW; ++m) { q[m] = qn[m]; s2[m] = sn[m]; }
-    if (CONS) {
-      if (IW || IX) {
-        if (!ALL && !NOSW && !(NAMED && xprev < 0)) __syncwarp();
-        if (IW) wrel();
-        if (IX && xprev >= 0) rel(xempty + xprev);
-      }
-      if (it + 1 < nit) load();
-      if (IX) cwait(xfull + xslot, xph);
-    } else {
-      if (IW) {
-        if (!ALL && !NOSW && !NAMED) __syncwarp();
-        wrel();
-      }
-      if (it + 1 < nit) load();
-      if (IX) cwait(xfull + xslot, xph);
-    }
-    const uint32_t xb = su32(sx + xslot * UXST);
-    const int xcur = xslot;
-    if (++xslot == USX) { xslot = 0; xph ^= 1; }
     uint32_t a[MW][4][4];
+    auto dq = [&]() {
 #pragma unroll
     for (int m = 0; m < MW; ++m) {
       const uint32_t v = ((__byte_perm(s2[m], 0u, 0x0100) << 4) & 0x07F007F0u) + 0x77007700u;
@@ -2099,6 +2088,42 @@ __global__ void __launch_bounds__(NTH, 1) ub9_kernel(const uint8_t* __restrict__
         a[m][i][3] = bmul2(((w >> 3) & 0x01C001C0u) | ((w << 1) & 0x80008000u), sg8);
       }
     }
+    };
+    if (EARLY) {   // split-phase: probe now, dequant (independent of both barriers), wait only if the probe failed
+      if (IW) {
+        if (!ALL && !NOSW) __syncwarp();
+        wrel();
+      }
+      const bool more = it + 1 < nit;
+      bool wok = !DQF, xok = !DQF;   // DQF: no probe, dequant then blocking waits (reorder-only ablation)
+      if (IW && more && !DQF) wok = TW ? mbar_try(su32(wfull + lslot), NB ? 1u : lph) : mbar_test(su32(wfull + lslot), NB ? 1u : lph);
+      if (IX && !DQF) xok = TW ? mbar_try(su32(xfull + xslot), NB ? 1u : xph) : mbar_test(su32(xfull + xslot), NB ? 1u : xph);
+      dq();
+      if (more) {
+        if (IW && !wok) cwait(wfull + lslot, lph);
+        load(false);
+      }
+      if (IX && !xok) cwait(xfull + xslot, xph);
+    } else if (CONS) {
+      if (IW || IX) {
+        if (!ALL && !NOSW && !(NAMED && xprev < 0)) __syncwarp();
+        if (IW) wrel();
+        if (IX && xprev >= 0) rel(xempty + xprev);
+      }
+      if (it + 1 < nit) load(true);
+      if (IX) cwait(xfull + xslot, xph);
+    } else {
+      if (IW) {
+        if (!ALL && !NOSW && !NAMED) __syncwarp();
+        wrel();
+      }
+      if (it + 1 < nit) load(true);
+      if (IX) cwait(xfull + xslot, xph);
+    }
+    const uint32_t xb = su32(sx + xslot * UXST);
+    const int xcur = xslot;
+    if (++xslot == USX) { xslot = 0; xph ^= 1; }
+    if (!EARLY) dq();
     const uint32_t xa = xb + (lane >> 3) * 128 + (lane & 7) * 16;
     if (XE) {   // all LDSMs first, release the X stage, then the MMAs
       uint32_t r[2][8];
@@ -2189,17 +2214,14 @@ std::vector<int64_t> ub_attrs_t() {
 #define UB_CFGS(X)                                      \
   X(1, ub::WG_ | ub::XG_)                               \
   X(2, 0)                                               \
-  X(5, ub::NB_)                                         \
   X(9, ub::WG_ | ub::XG_ | ub::ALL_)                    \
-  X(15, ub::WG_ | ub::XG_ | ub::ALL_ | ub::NAMED_)      \
-  X(16, ub::NB_ | ub::ALL_)                             \
-  X(17, ub::WG_ | ub::XG_ | ub::ALL_ | ub::CONS_)       \
-  X(18, ub::WG_ | ub::XG_ | ub::ALL_ | ub::NAMED_ | ub::CONS_) \
-  X(19, ub::WG_ | ub::ALL_)                             \
-  X(20, ub::XG_ | ub::ALL_)                             \
-  X(21, ub::WG_ | ub::XG_ | ub::NOSW_)                  \
-  X(22, ub::NB_ | ub::NOSW_)                            \
-  X(23, ub::NB_ | ub::ALL_ | ub::NOWAIT_)
+  X(23, ub::NB_ | ub::ALL_ | ub::NOWAIT_)               \
+  X(24, ub::WG_ | ub::XG_ | ub::EARLY_)                 \
+  X(25, ub::WG_ | ub::XG_ | ub::EARLY_ | ub::ALL_)      \
+  X(26, ub::WG_ | ub::XG_ | ub::EARLY_ | ub::ALL_ | ub::TW_) \
+  X(27, ub::NB_ | ub::EARLY_ | ub::ALL_)                \
+  X(28, ub::WG_ | ub::EARLY_ | ub::ALL_)                \
+  X(29, ub::WG_ | ub::XG_ | ub::EARLY_ | ub::ALL_ | ub::DQF_)
 
 std::vector<double> moe_ub(int64_t id, torch::Tensor src, torch::Tensor X, torch::Tensor out, torch::Tensor clk, int64_t nit, int64_t nb8) {
   cudaStream_t st = at::cuda::getCurrentCUDAStream();
@@ -2224,10 +2246,10 @@ std::vector<int64_t> moe_ub_attrs(int64_t id) {
   return {};
 }
 """
-UB_IDS = {1: "gated W+X (v5 ref)", 2: "ungated", 5: "NB: instrs, never block", 9: "gated, all lanes arrive",
-          15: "all-lanes + named W-empty", 16: "NB + all-lanes", 17: "all-lanes + consolidated",
-          18: "all-lanes + named + consolidated", 19: "W-only, all-lanes", 20: "X-only, all-lanes",
-          21: "gated, lane0 no syncwarp (unsafe)", 22: "NB + no syncwarp", 23: "NB all-lanes, no waits"}
+UB_IDS = {1: "gated W+X (v5 ref)", 2: "ungated", 9: "gated, all lanes arrive", 23: "NB all-lanes, no waits",
+          24: "split-phase wait", 25: "split-phase + all-lanes", 26: "split-phase(try_wait) + all-lanes",
+          27: "NB + split-phase + all-lanes", 28: "W-only split-phase + all-lanes",
+          29: "dequant-before-waits + all-lanes"}
 
 
 def _ub(state):
