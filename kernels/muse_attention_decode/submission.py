@@ -150,7 +150,7 @@ struct AttnParams {
   const __nv_bfloat16* qkv; long long qkv_stride;
   const int* seq_lens;
   const int64_t* cache_loc;
-  const int* page_table; int maxp; int page;
+  const int* page_table; long long pt_stride; int page;
   uint8_t* kc; uint8_t* vc;
   const float* k_scale; const float* v_scale;
   const float* inv_freq;
@@ -338,7 +338,7 @@ DEVI void attn_body(const AttnParams& p) {
   const int s1 = min(seq, s0 + chunk);
   const int ntiles = (s1 - s0 + TK - 1) / TK;
   const long long rowbytes = (long long)p.hkv * HD;
-  const int* pt = p.page_table + (long long)b * p.maxp;
+  const int* pt = p.page_table + (long long)b * p.pt_stride;
   const int lkey = tid >> 2, lpart = tid & 3;
 
   auto load_ent = [&](int t) {
@@ -667,7 +667,7 @@ static void launch_v(const AttnParams& p, int B, int hkv, int pad, cudaStream_t 
 }
 
 // variant: 0 = NS6/2 per SM, 1 = NS6 padded to 1 per SM, 2 = NS12 1 per SM, 3 = rows split in 2, 4 = rows split in 4
-void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table,
+void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table, int64_t pt_stride,
                   torch::Tensor kc, torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale,
                   torch::Tensor inv_freq, torch::Tensor out, int64_t L, int64_t hq, int64_t hkv, int64_t page,
                   int64_t window, int64_t rope, double sc, int64_t variant) {
@@ -677,7 +677,9 @@ void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache
   p.seq_lens = seq_lens.data_ptr<int>();
   p.cache_loc = cache_loc.data_ptr<int64_t>();
   p.page_table = page_table.data_ptr<int>();
-  p.maxp = (int)page_table.size(1);
+  TORCH_CHECK(page_table.dim() == 2 && page_table.scalar_type() == torch::kInt32 && page_table.stride(1) == 1 &&
+              pt_stride == page_table.stride(0), "page_table layout");
+  p.pt_stride = pt_stride;
   p.page = (int)page;
   p.kc = reinterpret_cast<uint8_t*>(kc.data_ptr());
   p.vc = reinterpret_cast<uint8_t*>(vc.data_ptr());
@@ -717,7 +719,7 @@ static void launch_split(const AttnParams& p, int B, int hkv, cudaStream_t strea
 }
 
 // variant: 0 = 3 stages / 4 blocks per SM, 1 = 4 stages / 3 blocks, 2 = 3 stages / 3 blocks
-void attn_split(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table,
+void attn_split(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table, int64_t pt_stride,
                 torch::Tensor kc, torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale,
                 torch::Tensor inv_freq, torch::Tensor out, torch::Tensor gpart, int64_t L, int64_t hq, int64_t hkv,
                 int64_t page, int64_t window, int64_t rope, double sc, int64_t nsp, int64_t variant) {
@@ -727,7 +729,9 @@ void attn_split(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_l
   p.seq_lens = seq_lens.data_ptr<int>();
   p.cache_loc = cache_loc.data_ptr<int64_t>();
   p.page_table = page_table.data_ptr<int>();
-  p.maxp = (int)page_table.size(1);
+  TORCH_CHECK(page_table.dim() == 2 && page_table.scalar_type() == torch::kInt32 && page_table.stride(1) == 1 &&
+              pt_stride == page_table.stride(0), "page_table layout");
+  p.pt_stride = pt_stride;
   p.page = (int)page;
   p.kc = reinterpret_cast<uint8_t*>(kc.data_ptr());
   p.vc = reinterpret_cast<uint8_t*>(vc.data_ptr());
@@ -827,11 +831,11 @@ void fa3_post(torch::Tensor o, torch::Tensor qkv, torch::Tensor out, int64_t hq,
 
 CPP_SRC = r"""
 #include <torch/extension.h>
-void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table,
+void attn_cluster(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table, int64_t pt_stride,
                   torch::Tensor kc, torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale,
                   torch::Tensor inv_freq, torch::Tensor out, int64_t L, int64_t hq, int64_t hkv, int64_t page,
                   int64_t window, int64_t rope, double sc, int64_t variant);
-void attn_split(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table,
+void attn_split(torch::Tensor qkv, torch::Tensor seq_lens, torch::Tensor cache_loc, torch::Tensor page_table, int64_t pt_stride,
                 torch::Tensor kc, torch::Tensor vc, torch::Tensor k_scale, torch::Tensor v_scale,
                 torch::Tensor inv_freq, torch::Tensor out, torch::Tensor gpart, int64_t L, int64_t hq, int64_t hkv,
                 int64_t page, int64_t window, int64_t rope, double sc, int64_t nsp, int64_t variant);
@@ -851,7 +855,7 @@ def _build():
         from torch.utils.cpp_extension import load_inline
         t0 = time.perf_counter()
         _MOD = load_inline(
-            name="attn_decode_v4", cpp_sources=CPP_SRC, cuda_sources=CUDA_SRC,
+            name="attn_decode_v4s", cpp_sources=CPP_SRC, cuda_sources=CUDA_SRC,
             functions=["attn_cluster", "attn_split", "fa3_pre", "fa3_post"],
             extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a", "-std=c++20",
                                "--expt-relaxed-constexpr"],
@@ -883,7 +887,7 @@ def _cluster(data, variant=0):
     qkv = data["qkv"]
     out = torch.empty((B, L, hq * 64), dtype=torch.bfloat16, device=qkv.device)
     sc = cfg["qk_scale_factor"] * cfg["sm_scale"] * LOG2E * cfg["kv_scale"]
-    _MOD.attn_cluster(qkv, data["seq_lens"], data["cache_loc"], data["page_table"], data["k_cache"],
+    _MOD.attn_cluster(qkv, data["seq_lens"], data["cache_loc"], data["page_table"], data["page_table"].stride(0), data["k_cache"],
                       data["v_cache"], data["k_scale"], data["v_scale"], _inv_freq(cfg["rope_theta"], qkv.device),
                       out, L, hq, hkv, cfg["page_size"], cfg["window"], 1 if cfg["rope_theta"] else 0, sc,
                       variant)
@@ -938,7 +942,7 @@ def _split(data, variant=None, nsp=None):
     out = torch.empty((B, L, hq * 64), dtype=torch.bfloat16, device=qkv.device)
     gpart = torch.empty((B * (hkv // 2) * nsp * 16 * L * 68,), dtype=torch.float32, device=qkv.device)
     sc = cfg["qk_scale_factor"] * cfg["sm_scale"] * LOG2E * cfg["kv_scale"]
-    _MOD.attn_split(qkv, data["seq_lens"], data["cache_loc"], data["page_table"], data["k_cache"],
+    _MOD.attn_split(qkv, data["seq_lens"], data["cache_loc"], data["page_table"], data["page_table"].stride(0), data["k_cache"],
                     data["v_cache"], data["k_scale"], data["v_scale"], _inv_freq(cfg["rope_theta"], qkv.device),
                     out, gpart, L, hq, hkv, cfg["page_size"], cfg["window"], 1 if cfg["rope_theta"] else 0, sc,
                     nsp, variant)
@@ -951,6 +955,7 @@ ROUTES = {"base": _baseline, "fa3pre": _fa3pre, "split": _split}
 for _n, _v in CL_VARIANTS.items():
     ROUTES[_n] = (lambda v: (lambda data: _cluster(data, v)))(_v)
 CUSTOM = [r for r in ROUTES if r != "base"]
+ROUTES["auto"] = lambda data: kernel_fn(data)   # guarded dispatcher (self-test only)
 # (route, layer class) -> validated by the import-time self-test on synthetic inputs
 _OK = {(r, c): False for r in CUSTOM for c in ("s", "f")}
 # (layer class, q_len, batch bucket) -> route. FIXED table, taken from the [tune] log of scored run
@@ -986,8 +991,48 @@ def _route(cfg):
     return "fa3pre" if _OK[("fa3pre", "f")] else "base"
 
 
+_GUARD_LOGGED = set()
+
+
+def _layout_reason(d):
+    """Host-side, metadata-only (dtype/stride/device/shape; never values, graph safe). None => the custom kernels
+    support these tensors; otherwise a short reason string and the caller uses the stock SGLang path."""
+    pt = d["page_table"]
+    if not (pt.is_cuda and d["qkv"].is_cuda and d["k_cache"].is_cuda and d["v_cache"].is_cuda):
+        return "non-cuda tensor"
+    if pt.dtype != torch.int32:
+        return "page_table dtype != int32"
+    if pt.dim() != 2:
+        return "page_table not 2-D"
+    if pt.stride(1) != 1:
+        return "page_table column stride != 1"
+    if pt.stride(0) < pt.size(1):
+        return "page_table row stride < row length"
+    if d["seq_lens"].dtype != torch.int32 or not d["seq_lens"].is_contiguous():
+        return "seq_lens not contiguous int32"
+    if d["cache_loc"].dtype != torch.int64 or not d["cache_loc"].is_contiguous():
+        return "cache_loc not contiguous int64"
+    if not d["qkv"].is_contiguous():
+        return "qkv not contiguous"
+    if not (d["k_cache"].is_contiguous() and d["v_cache"].is_contiguous()):
+        return "kv cache not contiguous"
+    if d["k_scale"].dtype != torch.float32 or d["v_scale"].dtype != torch.float32:
+        return "kv scale not float32"
+    return None
+
+
 def kernel_fn(data):
-    return ROUTES[_route(data["config"])](data)
+    cfg = data["config"]
+    r = _route(cfg)
+    if r != "base":
+        why = _layout_reason(data)
+        if why is not None:
+            key = ("s" if cfg["window"] else "f", why)
+            if key not in _GUARD_LOGGED:
+                _GUARD_LOGGED.add(key)
+                print(f"[guard] layer={key[0]} unsupported layout ({why}); using stock SGLang path", flush=True)
+            r = "base"
+    return ROUTES[r](data)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -1210,6 +1255,66 @@ def _selftest():
     print("[selftest] summary", _OK, f"t={time.perf_counter() - _T0:.0f}s", flush=True)
 
 
+def _layout_selftest():
+    """Page-table layout robustness: sliced / row-strided views must run the custom kernels correctly (incl. CUDA-graph
+    replay); non-unit column stride and non-int32 tables must hit the guard and use the stock path."""
+    def view_of(pt, kind):
+        B, n = pt.shape
+        if kind == "wide":        # [:B, :n] of a (B+5, n+57) buffer: row stride n+57 (SGLang max_bs x max_pages)
+            buf = torch.full((B + 5, n + 57), 7, dtype=torch.int32, device=pt.device)
+            buf[:B, :n] = pt
+            return buf[:B, :n]
+        if kind == "rows":        # [:B] of a (B+5, n) buffer: contiguous rows, like SGLang's [:bs, :]
+            buf = torch.full((B + 5, n), 7, dtype=torch.int32, device=pt.device)
+            buf[:B] = pt
+            return buf[:B]
+        if kind == "step2":       # [:, ::2] view: column stride 2
+            buf = torch.full((B, 2 * n), 7, dtype=torch.int32, device=pt.device)
+            buf[:, ::2] = pt
+            return buf[:, ::2]
+        return pt.long()          # "int64"
+    cases = [("s B3 L1", dict(batch=3, ctx=5000, layer="sliding", L=1)),
+             ("s B4 L8", dict(batch=4, ctx=5000, layer="sliding", L=8)),
+             ("f B4 L1", dict(batch=4, ctx=5000, layer="full", L=1)),
+             ("f B4 L8", dict(batch=4, ctx=5000, layer="full", L=8))]
+    ok_all = True
+    for i, (name, kw) in enumerate(cases):
+        base = _make(seed=3000 + i, spread="fixed", **kw)
+        cls = kw["layer"][0]
+        for kind in ("wide", "rows"):
+            d = dict(base)
+            d["page_table"] = view_of(base["page_table"], kind)
+            st = tuple(d["page_table"].stride())
+            for route in CUSTOM:
+                if not _OK[(route, cls)]:
+                    continue
+                if (kind == "rows" and name != "s B3 L1" and name != "f B4 L8"):
+                    continue
+                try:
+                    ok, msg = _check(route, d, graph=True)
+                except Exception as e:  # noqa: BLE001
+                    ok, msg = False, "EXC " + repr(e)[:300]
+                ok_all &= ok
+                print(f"[selftest] layout {kind:5s} stride{st} {route:7s} {name:8s} graph {'PASS' if ok else 'FAIL'} {msg}",
+                      flush=True)
+            why = _layout_reason(d)
+            print(f"[selftest] layout {kind:5s} guard reason={why} (expect None)", flush=True)
+            ok_all &= why is None
+        for kind in ("step2", "int64"):
+            d = dict(base)
+            d["page_table"] = view_of(base["page_table"], kind)
+            why = _layout_reason(d)
+            hit = why is not None
+            try:
+                ok, msg = _check("auto", d, graph=False)
+            except Exception as e:  # noqa: BLE001
+                ok, msg = None, "stock path raised on this layout: " + repr(e)[:160]
+            ok_all &= hit and ok is not False
+            print(f"[selftest] layout {kind:5s} stride{tuple(d['page_table'].stride())} {name:8s} guard={'HIT' if hit else 'MISS'}"
+                  f" ({why}) fallback {'PASS' if ok else ('n/a' if ok is None else 'FAIL')} {msg}", flush=True)
+    print("[selftest] layout summary", "PASS" if ok_all else "FAIL", flush=True)
+
+
 def _autotune():
     """PROFILE-only diagnostic: time every validated route on each scored shape. Does NOT affect routing."""
     t0 = time.perf_counter()
@@ -1411,6 +1516,8 @@ if torch.cuda.is_available():
             _selftest()
             print("[route] fixed table:", {k: (v if v == "base" or _OK[(v, k[0])] else "fallback")
                                            for k, v in _BEST.items()}, flush=True)
+        if _MOD is not None and SELFTEST:
+            _layout_selftest()
         if _MOD is not None and SELFTEST and TUNE_DIAG:
             _split_diag()
         if _MOD is not None and SELFTEST and PROFILE:
