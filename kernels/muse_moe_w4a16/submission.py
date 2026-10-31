@@ -1957,77 +1957,62 @@ DEVI void bulk_g2s(uint32_t dst, const void* src, uint32_t bytes, uint32_t mbar)
 }
 DEVI unsigned long long gtimer() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
 
-// XM: 0 = X resident in a 48 x 2 KB ring (re-armed when RING), 1 = v5 X gather (warps 1-3, cp.async 16 B from
-// global, canonical layout), 2 = unified ring (X rows bulk-copied by the producer lane into the W stage, 144 B pitch).
-template <int NW, int MW, int IL, int DQ, int RING, int XM>
+// XM: 0 = X resident (48 x 2 KB, ring re-armed when RING), 1 = v5 X gather (warps 1-3, cp.async 16 B from global).
+// HS: units per handshake. W barrier slot = HS consecutive 18 KB units (6/HS slots), X barrier stage = HS consecutive
+// 2 KB k64 blocks (48/HS stages, = v5's XKB layout); consumers wait/arrive once per HS units. Same bytes in flight.
+template <int NW, int MW, int IL, int DQ, int RING, int XM, int HS>
 __global__ void __launch_bounds__(128 + NW * 32, 1) ub_kernel(const uint8_t* __restrict__ src, const uint8_t* __restrict__ X,
                                                               float* __restrict__ out, long long* __restrict__ clk,
                                                               int nit, int nb8) {
   constexpr int NTH = 128 + NW * 32, NA = 8, TPK = NW * MW;   // TPK: m16 tiles per k64 block in a unit
+  constexpr int NBW = USW / HS, NBX = USX / HS;               // W / X barrier slots
   static_assert(NW * MW * IL == 32, "a unit is 32 tile-blocks");
-  static_assert(XM != 2 || IL == 1, "unified ring wired for IL 1");
   static_assert(XM != 1 || RING, "X gather needs the rings");
-  constexpr int WS = XM == 2 ? WST + 2304 : WST;              // stage stride (XM 2: + 16 rows x 144 B of X)
-  constexpr int SMB = USW * WS + (XM == 2 ? 0 : USX * UXST);
+  static_assert(HS == 1 || IL == 1, "HS > 1 wired for IL 1");
   const int nrow = 8 * nb8;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sw = smem;
-  uint8_t* sx = smem + USW * WS;
-  uint64_t* wfull = reinterpret_cast<uint64_t*>(smem + SMB);
+  uint8_t* sx = smem + USW * WST;
+  uint64_t* wfull = reinterpret_cast<uint64_t*>(smem + USMEM);
   uint64_t* wempty = wfull + USW;
   uint64_t* xfull = wempty + USW;
   uint64_t* xempty = xfull + USX;
   unsigned long long* s_t = reinterpret_cast<unsigned long long*>(xempty + USX);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  for (int i = tid; i < USW * WST / 16; i += NTH)
-    *reinterpret_cast<uint4*>(smem + (i / (WST / 16)) * WS + (i % (WST / 16)) * 16) = reinterpret_cast<const uint4*>(src)[i];
-  if (XM == 0)
-    for (int i = tid; i < USX * UXST / 16; i += NTH)
-      reinterpret_cast<uint4*>(sx)[i] = reinterpret_cast<const uint4*>(src + USW * WST)[i];
+  for (int i = tid; i < (XM == 0 ? USMEM : USW * WST) / 16; i += NTH)
+    reinterpret_cast<uint4*>(smem)[i] = reinterpret_cast<const uint4*>(src)[i];
   if (tid == 0) {
-    for (int s = 0; s < USW; ++s) { mbar_init(su32(wfull + s), 1); mbar_init(su32(wempty + s), NW); }
-    for (int s = 0; s < USX; ++s) { mbar_init(su32(xfull + s), XM == 1 ? 96 : 1); mbar_init(su32(xempty + s), NW); }
+    for (int s = 0; s < NBW; ++s) { mbar_init(su32(wfull + s), 1); mbar_init(su32(wempty + s), NW); }
+    for (int s = 0; s < NBX; ++s) { mbar_init(su32(xfull + s), XM == 1 ? 96 : 1); mbar_init(su32(xempty + s), NW); }
     s_t[0] = ~0ull; s_t[1] = 0; s_t[2] = ~0ull; s_t[3] = 0; s_t[4] = 0;
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
   if (warp < 4) {
-    if (XM == 2) {
-      if (warp == 0 && lane == 0) {   // unified producer: per unit, nrow X rows (128 B each) onto the stage barrier
-        int slot = 0;
-        uint32_t ph = 0;
-        for (int u = 0; u < nit; ++u) {
-          mbar_wait(su32(wempty + slot), ph ^ 1);
-          mbar_expect_tx(su32(wfull + slot), nrow * 128);
-          const uint32_t dst = su32(sw + slot * WS + WST);
-          for (int r = 0; r < nrow; ++r)
-            bulk_g2s(dst + r * 144, X + (size_t)(r + 16 * ((u >> 6) & 3)) * 8192 + (u & 63) * 128, 128, su32(wfull + slot));
-          if (++slot == USW) { slot = 0; ph ^= 1; }
-        }
-      }
-      return;
-    }
-    if (XM == 1 && warp >= 1) {   // v5 activation producers (XKB 1): 16 B cp.async gathers, canonical K-major layout
+    if (XM == 1 && warp >= 1) {   // v5 activation producers: 16 B cp.async gathers, canonical K-major layout
       const int xt = tid - 32;
       int slot = 0;
       uint32_t ph = 0;
-      for (int st = 0; st < nit * IL; ++st) {
+      for (int st = 0; st < nit * IL / HS; ++st) {
         mbar_wait(su32(xempty + slot), ph ^ 1);
-        const uint32_t base = su32(sx + slot * UXST);
-        const int kb = st & 63;
-        for (int q = xt; q < nrow * 8; q += 96) {
-          const int r = ((q / 64) << 3) | (q & 7);
-          const int j = (q >> 3) & 7;
-          const uint32_t dst = base + (r >> 3) * 1024 + j * 128 + (r & 7) * 16;
-          cpa16(dst, X + (size_t)(r + 16 * ((st >> 6) & 3)) * 8192 + kb * 128 + j * 16, 16);
+#pragma unroll
+        for (int kb = 0; kb < HS; ++kb) {
+          const int blk = st * HS + kb;
+          const uint32_t base = su32(sx + (blk % USX) * UXST);
+          for (int q = xt; q < nrow * 8; q += 96) {
+            const int r = ((q / 64) << 3) | (q & 7);
+            const int j = (q >> 3) & 7;
+            const uint32_t dst = base + (r >> 3) * 1024 + j * 128 + (r & 7) * 16;
+            cpa16(dst, X + (size_t)(r + 16 * ((blk >> 6) & 3)) * 8192 + (blk & 63) * 128 + j * 16, 16);
+          }
         }
         cpa_arrive(su32(xfull + slot));
-        if (++slot == USX) { slot = 0; ph ^= 1; }
+        if (++slot == NBX) { slot = 0; ph ^= 1; }
       }
       return;
     }
-    if (RING && lane == 0 && warp < 2) {   // re-armers: warp 0 = W ring (1 per unit), warp 1 = X ring (IL per unit)
-      const int S = warp == 0 ? USW : USX, n = warp == 0 ? nit : nit * IL;
+    if (RING && lane == 0 && warp < 2) {   // re-armers: warp 0 = W ring, warp 1 = X ring (XM 0)
+      const int S = warp == 0 ? NBW : NBX, n = warp == 0 ? nit / HS : nit * IL / HS;
       uint64_t* full = warp == 0 ? wfull : xfull;
       uint64_t* empty = warp == 0 ? wempty : xempty;
       int slot = 0;
@@ -2050,19 +2035,20 @@ __global__ void __launch_bounds__(128 + NW * 32, 1) ub_kernel(const uint8_t* __r
       for (int i = 0; i < NA; ++i) acc[l][m][i] = 0.f;
   uint4 qn[IL][MW];
   uint32_t sn[IL][MW];
-  int lslot = 0, rslot = 0, xslot = 0;
+  int lslot = 0, lsub = 0, lbar = 0, rsub = 0, rbar = 0, xslot = 0, xsub = 0, xbar = 0;
   uint32_t lph = 0, xph = 0;
   auto load = [&]() {
-    if (RING) mbar_wait(su32(wfull + lslot), lph);
+    if (RING && lsub == 0) mbar_wait(su32(wfull + lbar), lph);
 #pragma unroll
     for (int l = 0; l < IL; ++l)
 #pragma unroll
       for (int m = 0; m < MW; ++m) {
-        const uint8_t* blk = sw + lslot * WS + (l * TPK + wq * MW + m) * 576;
+        const uint8_t* blk = sw + lslot * WST + (l * TPK + wq * MW + m) * 576;
         qn[l][m] = *reinterpret_cast<const uint4*>(blk + lane * 16);
         sn[l][m] = *reinterpret_cast<const uint16_t*>(blk + 512 + lane * 2);
       }
-    if (++lslot == USW) { lslot = 0; lph ^= 1; }
+    if (++lslot == USW) lslot = 0;
+    if (++lsub == HS) { lsub = 0; if (++lbar == NBW) { lbar = 0; lph ^= 1; } }
   };
   __syncwarp();
   const unsigned long long t0 = clock64(), g0 = gtimer();
@@ -2074,20 +2060,21 @@ __global__ void __launch_bounds__(128 + NW * 32, 1) ub_kernel(const uint8_t* __r
     for (int l = 0; l < IL; ++l)
 #pragma unroll
       for (int m = 0; m < MW; ++m) { q[l][m] = qn[l][m]; s2[l][m] = sn[l][m]; }
-    const int cslot = rslot;
-    if (XM != 2) {
+    if (++rsub == HS) {
+      rsub = 0;
       __syncwarp();
-      if (RING && lane == 0) mbar_arrive(su32(wempty + rslot));
-      if (++rslot == USW) rslot = 0;
+      if (RING && lane == 0) mbar_arrive(su32(wempty + rbar));
+      if (++rbar == NBW) rbar = 0;
     }
     if (it + 1 < nit) load();
     uint32_t xbs[IL];
+    int xrel = -1;
 #pragma unroll
     for (int l = 0; l < IL; ++l) {
-      if (XM == 2) { xbs[l] = su32(sw + cslot * WS + WST); continue; }
-      if (RING) mbar_wait(su32(xfull + xslot), xph);
+      if (RING && xsub == 0) mbar_wait(su32(xfull + xbar), xph);
       xbs[l] = su32(sx + xslot * UXST);
-      if (++xslot == USX) { xslot = 0; xph ^= 1; }
+      if (++xslot == USX) xslot = 0;
+      if (++xsub == HS) { xsub = 0; xrel = xbar; if (++xbar == NBX) { xbar = 0; xph ^= 1; } }
     }
     uint32_t a[IL][MW][4][4];
 #pragma unroll
@@ -2115,14 +2102,13 @@ __global__ void __launch_bounds__(128 + NW * 32, 1) ub_kernel(const uint8_t* __r
       }
 #pragma unroll
     for (int l = 0; l < IL; ++l) {
-      const uint32_t xa = XM == 2 ? xbs[l] + (lane & 7) * 144 + (lane >> 3) * 16 : xbs[l] + (lane >> 3) * 128 + (lane & 7) * 16;
-      constexpr int NSTR = XM == 2 ? 8 * 144 : 1024, KSTR = XM == 2 ? 64 : 512;
+      const uint32_t xa = xbs[l] + (lane >> 3) * 128 + (lane & 7) * 16;
 #pragma unroll
       for (int n = 0; n < 2; ++n) {
         if (n < nb8) {
           uint32_t r0, r1, r2, r3, r4, r5, r6, r7;
-          ldsm4(xa + n * NSTR, r0, r1, r2, r3);
-          ldsm4(xa + n * NSTR + KSTR, r4, r5, r6, r7);
+          ldsm4(xa + n * 1024, r0, r1, r2, r3);
+          ldsm4(xa + n * 1024 + 512, r4, r5, r6, r7);
 #pragma unroll
           for (int m = 0; m < MW; ++m) {
             float* c = acc[l][m] + n * 4;
@@ -2134,14 +2120,12 @@ __global__ void __launch_bounds__(128 + NW * 32, 1) ub_kernel(const uint8_t* __r
         }
       }
     }
-    __syncwarp();
-    if (XM == 2) {
-      if (lane == 0) mbar_arrive(su32(wempty + rslot));
-      if (++rslot == USW) rslot = 0;
-    } else if (RING && lane == 0) {
-      int xs = xslot;
-#pragma unroll
-      for (int l = 0; l < IL; ++l) { xs = xs == 0 ? USX - 1 : xs - 1; mbar_arrive(su32(xempty + xs)); }
+    if (xrel >= 0) {   // IL 1 or 2 with HS 1: release every X stage completed in this iteration
+      __syncwarp();
+      if (RING && lane == 0) {
+        if (IL == 2 && HS == 1) mbar_arrive(su32(xempty + (xrel == 0 ? NBX - 1 : xrel - 1)));
+        mbar_arrive(su32(xempty + xrel));
+      }
     }
   }
   float sum = 0.f;
@@ -2166,32 +2150,35 @@ __global__ void __launch_bounds__(128 + NW * 32, 1) ub_kernel(const uint8_t* __r
   }
 }
 
-template <int NW, int MW, int IL, int DQ, int RING, int XM>
+template <int NW, int MW, int IL, int DQ, int RING, int XM, int HS>
 void ub_launch(const uint8_t* src, const uint8_t* X, float* out, long long* clk, int nit, int nb8, cudaStream_t st) {
-  auto kern = ub_kernel<NW, MW, IL, DQ, RING, XM>;
+  auto kern = ub_kernel<NW, MW, IL, DQ, RING, XM, HS>;
   C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, 232448));
   const int nsm = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
   kern<<<nsm, 128 + NW * 32, USMEM + 1024, st>>>(src, X, out, clk, nit, nb8);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-template <int NW, int MW, int IL, int DQ, int RING, int XM>
+template <int NW, int MW, int IL, int DQ, int RING, int XM, int HS>
 std::vector<int64_t> ub_attrs_t() {
   cudaFuncAttributes a;
-  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, ub_kernel<NW, MW, IL, DQ, RING, XM>));
+  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, ub_kernel<NW, MW, IL, DQ, RING, XM, HS>));
   return {(int64_t)a.numRegs, (int64_t)a.localSizeBytes};
 }
 }  // namespace ub
 
 // id, NW (consumer warps), MW (m16 tiles/warp), IL (k64 blocks in flight per warp, own accumulators), DQ, RING
-#define UB_CFGS(X)          \
-  X(1, 16, 2, 1, 1, 1, 0)   \
-  X(2, 16, 2, 1, 1, 0, 0)   \
-  X(4, 8, 4, 1, 1, 1, 0)    \
-  X(21, 16, 2, 1, 1, 1, 1)  \
-  X(22, 16, 2, 1, 1, 1, 2)  \
-  X(23, 8, 4, 1, 1, 1, 2)   \
-  X(24, 8, 4, 1, 1, 1, 1)   \
-  X(25, 16, 2, 1, 0, 1, 2)
+// id, NW, MW, IL, DQ, RING, XM, HS
+#define UB_CFGS(X)             \
+  X(1, 16, 2, 1, 1, 1, 0, 1)   \
+  X(2, 16, 2, 1, 1, 0, 0, 1)   \
+  X(21, 16, 2, 1, 1, 1, 1, 1)  \
+  X(24, 8, 4, 1, 1, 1, 1, 1)   \
+  X(31, 16, 2, 1, 1, 1, 1, 2)  \
+  X(32, 8, 4, 1, 1, 1, 1, 2)   \
+  X(33, 16, 2, 1, 1, 1, 0, 2)  \
+  X(34, 16, 2, 1, 1, 1, 1, 3)  \
+  X(35, 8, 4, 1, 1, 1, 1, 3)   \
+  X(36, 16, 2, 1, 1, 1, 0, 6)
 
 std::vector<double> moe_ub(int64_t id, torch::Tensor src, torch::Tensor X, torch::Tensor out, torch::Tensor clk, int64_t nit, int64_t nb8) {
   cudaStream_t st = at::cuda::getCurrentCUDAStream();
@@ -2217,9 +2204,9 @@ std::vector<int64_t> moe_ub_attrs(int64_t id) {
   return {};
 }
 """
-UB_IDS = {1: "v5 W16 MW2 gated, X resident", 2: "v5 ungated, X resident", 4: "W8 MW4 gated, X resident",
-          21: "v5 faithful (cp.async X gather)", 22: "unified W16 MW2", 23: "unified W8 MW4", 24: "W8 MW4 + v5 X gather",
-          25: "unified W16 MW2 min-dq"}
+UB_IDS = {1: "v5 gated, X resident (HS1)", 2: "v5 ungated, X resident", 21: "v5 faithful (cp.async X), HS1",
+          24: "W8 MW4 + X gather, HS1", 31: "v5 + X gather, HS2", 32: "W8 MW4 + X gather, HS2",
+          33: "v5 X resident, HS2", 34: "v5 + X gather, HS3", 35: "W8 MW4 + X gather, HS3", 36: "v5 X resident, HS6"}
 
 
 def _ub(state):
@@ -2236,7 +2223,7 @@ def _ub(state):
     xg = (torch.randn(64 * 4096, device="cuda", generator=g) * 0.5).to(torch.bfloat16)
     out = torch.zeros(nsm * 640, dtype=torch.float32, device="cuda")
     clk = torch.zeros(nsm * 4, dtype=torch.int64, device="cuda")
-    nit = 256
+    nit = 252   # divisible by HS 1, 2, 3, 6
     print(f"[ub] nit={nit} units/CTA, {nsm} CTAs; clk/unit = SM clk per 32 tile-blocks (v5 full-kernel DBG6 ~0.79 us/unit)", flush=True)
     for i, name in UB_IDS.items():
         regs, loc = ext.moe_ub_attrs(i)
