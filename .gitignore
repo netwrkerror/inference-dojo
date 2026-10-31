@@ -17,6 +17,10 @@ __pycache__/
 
 # docs
 NOTES.md
+# autonomous-run status (local only)
+STATUS.md
+HANDOFF.md
+NOTES_bf16.md
 # moe run notes/status (local only)
 NOTES_moe.md
 STATUS_moe.md
