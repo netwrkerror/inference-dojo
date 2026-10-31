@@ -1,0 +1,283 @@
+# Serving-track port plan (draft 2026-10-31, read-only analysis, no judge runs)
+
+Status: **plan only.** No code is written, no serve check has been spent, and nothing here is committed.
+Line numbers refer to `ref/sglang` at a55ab7d5 under `python/sglang/srt/` unless a path says otherwise.
+"Measured" = a judge job ID. "Estimated" = my arithmetic, not yet validated.
+
+## 1. Goal and constraints
+**Goal:** make stock SGLang (a55ab7d5) serve Muse Spark Open faster on 8xH200 by porting the kernel-track kernels into
+its decode/verify path. Learning comes first, score second (CLAUDE.md).
+
+**Hard rules (CLAUDE.md "Serving rules"):**
+- The diff touches only `python/sglang/`, source and JSON only. Not `srt/model_loader/`. No renames, no binaries.
+  At most 720 KB, and no added line over 400 chars. Prebuilt sgl-kernel is not rebuilt, so custom CUDA is built at
+  runtime (`torch.utils.cpp_extension.load_inline`, or SGLang's own JIT in `python/sglang/kernels/jit/`), or written in Triton.
+- Same model: 8 routed experts per token, 2,048-token sliding window, every norm, and the same registered parameter
+  names and shapes (repacking after load is OK). BF16 activations and FP8 KV cache, as in stock.
+- The DFlash drafter keeps its released weights. We may make it faster but never change, retrain or replace it.
+- Outputs agree with stock about as well as stock agrees with itself. Exactly 220 output tokens per request.
+- TTFT at each load must be ≤ 2x stock, or that load can't raise the score.
+- Workload: hidden multi-turn agentic coding conversations at concurrency 1, 4, 16 and 32.
+
+**Budget:** 1 `okc serve submit` + 3 `okc serve check` per day. Each check runs "one short rung" (okc help).
+Dates per CLAUDE.md (not verified against official rules): serving runs Nov 5 to Nov 19, and the kernel track closes
+Nov 4, 11:59 pm PT. HANDOFF.md (10-31 ~17Z) records that the prize amounts and serving dates were not found in
+TASK.md, AGENTS.md, okc or the site.
+
+**Size check (measured locally):** moe v9 85 KB + attn v4 66 KB + bf16 v12 59 KB = 210 KB of source, longest line
+154 chars. The 720 KB and 400-char limits are not binding, even if all three are ported whole.
+
+## 2. Serving shapes per GPU (8xH200, TP8 attention + EP8 experts)
+From the kernel-track specs: TP8 gives 16 q-heads and 2 kv-heads per GPU, head_dim 64 (attn TASK.md:28,
+submission_v4 `_route`). The GPU holds 32 of the 256 experts under EP8, and **every token arrives at every GPU**
+(moe TASK.md:29). That matches the code: attention is TP, and MoE output is all-reduced in `_reduce_and_unpool`
+(models/muse_spark.py:750-760). There are 62 layers: 46 sliding and 16 full (attn TASK.md weights). 60 of them are MoE.
+
+**DFlash changes which shapes matter.** With DFlash on, every target step is a TARGET_VERIFY over each request's
+draft block (8 tokens per the kernel-track TASK.md "default recipe". `dflash_worker_v2.py:491-506` picks the block
+size from the draft config or `speculative_num_draft_tokens`, so **confirm 8 from `okc serve init` launch args**).
+The target model then (almost) never runs a 1-token decode.
+
+| concurrency c | target verify tokens M = 8c (all GPUs) | MoE M per GPU | attention per GPU | kernel-track coverage |
+|---|---|---|---|---|
+| 1  | 8   | 8   | B1, q_len 8  | moe bs8, attn verify 1 (measured) |
+| 4  | 32  | 32  | B4, q_len 8  | moe bs32 measured (as decode 32); attn B4 L8 validated in tests, **not timed** |
+| 16 | 128 | 128 | B16, q_len 8 | moe bs128, attn verify 16 (measured) |
+| 32 | 256 | 256 | B32, q_len 8 | moe bs256, attn verify 32 (measured) |
+
+- Batches pad up to a captured CUDA-graph size (`runner/decode_cuda_graph_runner.py:332-343`,
+  `base_cuda_graph_runner.py:73-93`), so a run can also see M = 8 x {2,3,12,24,...}. moe cfg 111 serves any
+  M ≤ CFG_MAX_M (~612), so every verify M fits. Attention routes bucket B<8 / <24 / else (`_route`).
+- Prefill and extend (TTFT) stay on stock: Marlin MoE + FA3. MoE v5/v9 lost 0.51–0.64x to Marlin at T=753/3012/16384
+  (check a1bc8e7d792748cf).
+- **Split-KV (row 4) is a 1-token-decode kernel.** Under DFlash it would only run if some path does L=1 target
+  decode. Shape logging in H1 will show whether that happens. Until then it ranks last (see section 7).
+
+## 3. Where each kernel plugs in
+### (a) MoE experts, decode/verify (moe v9, 1.504x measured, 7495a68cfd584f37)
+- **Stock path on H200:** `_resolve_moe_runner_backend` picks MARLIN for sm80–sm9x (layers/muse_spark_fp4_moe.py:55-61).
+  `MuseSpark1xFp4Experts.forward` → `_forward_marlin` (:697, :576) → `_marlin_expert_outputs` (:451-574: align,
+  Marlin GEMM1, silu_and_mul, Marlin GEMM2) → `fused_post_expert_norm_weighted_sum` (:603-611).
+- **Hook:** in `_forward_marlin` (:576), after `pre_expert_norm` (:595-596). Route to our wg g1 + g2 + finalize
+  (`_wg_fn`) when **all** of these hold: `forward_mode.is_decode() or is_target_verify()`, M ≤ CFG_MAX_M[111], not
+  `sp_active` (the SP path is `_forward_sp_experts`, models/muse_spark.py:893), num_local_experts == 32,
+  and the startup self-test passed. Otherwise use stock Marlin unchanged. The forward_mode check needs `forward_batch`,
+  which `_forward_experts` doesn't receive today (models/muse_spark.py:806). Either pass it down, or read the global
+  forward context the code already uses (`get_forward()`).
+- **Weights:** our layout is packed from the **native** NVFP4 tensors (`_wg_prepare`, moe v9 :1886). Marlin deletes the
+  natives after repacking (`_process_weights_for_marlin`, layers/quantization/muse_spark_nvfp4_moe.py:128-140).
+  `MuseSpark1xForCausalLM.load_weights` ends with `self.post_load_weights()` (models/muse_spark.py:1696). That
+  runs **before** the loader's `process_weights_after_loading` (model_loader/loader.py:866 etc.), so the natives
+  still exist there.
+  Pack in `post_load_weights` (:1698), or at the top of `_process_weights_for_marlin` (outside model_loader, so allowed).
+  Keep packed tensors as plain attributes, not registered params/buffers (rule: same registered names).
+  Port **only the wg/cfg 111 layout + a13/a2 scales**. v9's `_custom_prepare` layouts 0/1 and its Marlin bank are
+  kernel-track scaffolding.
+- **Scale/norm parity to verify:** Marlin folds gate/up `weight_scale_2` into the gate column and relies on the
+  post-expert RMSNorm to cancel the gain (:584-593). Our finalize uses `1 + post_norm_w`, eps 1e-8. Serving uses
+  `MuseSpark1xRMSNormWithInputScale(eps=config.post_norm_eps, zero_centered_gamma, gain_center "one")`
+  (models/muse_spark.py:600-608) and `set_post_expert_norm` (:204). Take weight/eps from the same effective weight
+  stock binds. Gate/up row order (`_gateup_rows`) must match the checkpoint. The self-test settles both.
+- **Concurrency:** the router runs on `side_stream` while the pooler runs on main. Main then waits on side before the
+  experts (models/muse_spark.py:861-874), so nothing runs beside our persistent kernel inside a layer.
+
+### (b) Fused sliding-window attention, verify (attn v4 routes)
+- **Stock path:** `MuseSpark1xAttention.gated_attention` (models/muse_spark.py:452-483): FusedQKNorm (+RoPE) →
+  `self.attn(...)` (:482) → RadixAttention → `FlashAttentionBackend.forward_extend` for TARGET_VERIFY (:1390,
+  verify branch ~:1505) / `forward_decode` (:1958) → FA3 → `_fused_o_norm_gate` (:483).
+- **Hook:** at `gated_attention` (:452), which replaces qk-norm + KV store + FP8 q cast + FA3 + norm-gate. That's
+  exactly what our kernels fuse. Conditions: backend is `FlashAttentionBackend`, mode decode/target_verify, head_dim 64,
+  16/2 heads, page size 1, no cascade/local attention, `is_prefill_aware_swa` inactive (pa_swa switches to its
+  own page table, :2149-2153), ragged verify mode STATIC (`speculative/ragged_verify.py`, env
+  `SGLANG_RAGGED_VERIFY_MODE`) so q_len is a fixed 8, and k/v scales as in our tests.
+- **Inputs from the backend's `forward_metadata`:** `cache_seqlens_int32`, `cu_seqlens_q`, and the page table chosen
+  **exactly as stock chooses it**. For sliding layers with `use_sliding_window_kv_pool` that is `swa_page_table`, or the
+  translated table (:2135-2145, :1561-1565). The store location is `swa_out_cache_loc` for sliding layers, else
+  `out_cache_loc` (`KVWriteLoc.for_layer`, :1985-1996).
+- **Routes that apply (DFlash verify, L8):** sliding B<8 → `clrg4`. Sliding B16/B32 → `fa3pre`. Full L8 (all B) →
+  `fa3pre`. Measured: sliding verify 1.25–1.32x (attn checks 4–9), full B1 1.13–1.19x (attn check 4,
+  5684465dd10a4841). v4 overall 1.315x (09c1b43d7d5e4e75). fa3pre's outside-main overhead is 36–44% of sliding
+  verify B16/B32 (profiling a51e23e73c494e56).
+- **Fallback:** anything not matching → stock path, untouched.
+
+### (c) Split-KV full-attention decode (attn v4 `_SPLIT_TABLE`)
+- Same hook as (b), only for full layers with q_len 1 at B≈16/32 (`_SPLIT_TABLE = {(1,16):(2,56),(1,32):(2,28)}`).
+  Measured: full L1 B16 201→151 µs, B32 386→271 µs (check 08f6d450732e435f). **Expected serving value ≈ 0 under
+  DFlash** (see section 2). Port only if H1's shape log shows L=1 target steps.
+
+### (d) BF16 stream projections (bf16 v12, 1.210x measured, b271db635aa34ae0). Optional
+- Hooks: `qkv_proj` (QKVOGateParallelLinear, models/muse_spark.py:334-345) and the pooler
+  `bf16_gemm_dispatch(hidden_states, pre_expert_proj.weight)` (:853-855; nn.Linear on CUDA, :570-575). The unpooler
+  is in `_reduce_and_unpool` (:761-773, `gemm_ag` when supported, else `bf16_gemm_dispatch`).
+  The dispatcher itself is `layers/quantization/unquant.py:460`.
+- Routes: qkv_gate m≤16, pooler m≤32. Under DFlash M=8c, so only c=1 (M=8) and c=4 (pooler, M=32) benefit.
+  In-layer saving ~0.5–1.5 µs per call (decode check 744623c9b04d4957 notes). Low priority.
+
+## 4. Startup-compile gate (serving row 10)
+- **Where:** pack weights in `post_load_weights` (models/muse_spark.py:1698). Build + self-test after the loader
+  finishes: add a model hook call in `ModelRunner.maybe_apply_post_load_model_transforms`
+  (model_executor/model_runner.py:777). That runs after `load_model()` (:673) and before the KV pool and graph capture.
+  Skip it when `self.is_draft_worker` so the DFlash drafter is untouched. All of this happens **before the server
+  reports ready**, so TTFT measurements never include it.
+- **Build cost (measured):** decode_layer v7 prepare 131–133 s total (moe 34.0, attn 48.3, stream 22.3 s, check
+  8c52e035a7f04d7d). load_inline is ~21–33 s per module (serving row 10).
+- **Parallelism across 8 ranks:** torch's load_inline hashes source + flags into the build dir name and holds a file
+  lock. Ranks that ask for the same module wait for one build and then load it. Order the builds by rank (rank r builds
+  module r mod 3 first, then loads all), so three modules compile at once. Wall time ≈ max(module), ~50 s (estimated).
+  Use one shared `TORCH_EXTENSIONS_DIR` on local disk. Assume a cold cache on every judge run.
+- **Weight repack for 60 layers x 32 experts is not measured.** v9 packs per expert in a Python loop
+  (`_wg_prepare`). Vectorize it across experts and time it in a kernel-track check (one layer x60) before any serve check.
+- **On failure** (compile error, self-test mismatch, OOM while packing): log once, set the route flag off, and free the
+  packed tensors. Stock path, server still starts.
+- **CUDA graphs:** capture goes through `runner/decode_cuda_graph_runner.py` `capture()` (:1060) → `capture_one_shape`
+  (:1174) → `runner_backend/full_cuda_graph_backend.py:161`. (The brief's `cuda_graph_runner.py` doesn't exist at
+  this commit.) Our ops are already graph-safe, as the kernel-track audits showed: no host sync, routes decided by
+  shape/config only, `torch.empty` from the graph pool, and fixed workspaces (`wsp`, `cnt`). The routes must be decided
+  at capture time from static facts (mode, captured bs, block size), never from tensor values.
+- **Deadlock safety:** the persistent MoE kernel has no inter-block waits (last-arriver stream-K fixup only; v9 audit,
+  HANDOFF 10-31). If another stream occupies SMs, its blocks just queue. Inside a layer nothing overlaps the experts
+  anyway (section 3a). Still to check in the port: the overlap scheduler and DFlash drafter streams (`dflash_worker_v2.py`)
+  for any kernel that spins waiting on ours. The attention cluster kernels use DSMEM within one cluster only.
+  The `cnt` counters must be reset per launch (v9 memsets), including on graph replay.
+
+## 5. Correctness gate
+1. **Startup self-test per route** (as our prepare() validation): run the stock op and ours on synthetic inputs
+   **and on this layer's real packed weights**, at every captured M / B (MoE M ∈ 8 x captured bs; attention B ∈ captured
+   bs, sliding + full, odd and long contexts, SWA page tables). Run inside a CUDA graph capture + replay with fresh
+   inputs. Pass if our error vs an FP32 reference is ≤ ~1.1x stock's error vs the same reference (the kernel-track
+   checks.py tolerances as floor). One failure turns that route off on that rank. All ranks must agree:
+   all-reduce a pass flag, so TP ranks never mix paths.
+2. **Determinism:** our ops use fixed-order reductions (split_combine fixed s-order; finalize fixed k-order). **Verify**
+   the stream-K last-arriver fixup sums partials in a fixed order, not arrival order. Otherwise bits change run to run.
+3. **Agreement before a serve check:** we can't run the server locally (no GPU). Proxy = the kernel-track decode_layer
+   check, which validates the whole layer vs reference with these exact kernels (v7 passed 13/13). Plus a kernel-track
+   check whose prepare() runs the step-1 self-tests at the serving shapes above. The serve check report is the first
+   real agreement measurement. Note that small logit shifts also move DFlash acceptance, which changes throughput as
+   well as agreement.
+
+## 6. Order of work and budget
+Nov 1–4 (kernel track still open; checks are 20/day/problem, unscored). No GPU on the Mac, so local work is coding, lint,
+diff size/line-length checks, and reading.
+
+| # | Hypothesis (one per serve check) | Validate first | Expected gain (source) | Branch (user creates) |
+|---|---|---|---|---|
+| K1 | moe v9 correct + timed at M = 8x{1,2,3,4,12,16,24,32}; vectorized repack time x60 | moe kernel-track check (prepare-time selftest + PROFILE sweep); **approved by the user 2026-10-31, before Nov 4** | correctness/timing only. v9 per-bs µs at 1/8/16/32/128/256 measured (submit 7495a68cfd584f37) | `feat/moe` worktree |
+| K2 | attn routes correct + timed at L8, B ∈ {1,2,3,4,12,24}, SWA-pool page tables | attn kernel-track check; **approved by the user 2026-10-31, before Nov 4** | correctness/timing only (B4 timing unmeasured today) | `feat/attention-decode` |
+| H1 | **MoE v9 in verify/decode** (Marlin kept for extend/prefill) + startup gate + shape/route logging | K1, local diff checks | Estimated +8–15% decode throughput: experts are 50–67% of a decode_layer case (STATUS_decode), v9 1.504x geomean, 1.10–1.6x per bs. Not measured in serving | `feat/serving-moe-verify` |
+| H2 | + fused sliding/fa3pre attention for verify | K2, H1 passed | Estimated +3–8%: sliding verify 1.25–1.32x, full B1 1.13–1.19x (attn checks 4–9) | `feat/serving-attn-verify` |
+| H3 | + bf16 stream projections at M ≤ 32 | H2 passed | Estimated +1–2% at c=1/4, 0 at c=16/32 (bf16 v12; ~0.5–1.5 µs/call) | `feat/serving-proj` |
+| H5 | **PDL** between our dependent launches (moe g1→g2→finalize, fa3pre pre→FA3→post). **Measure first, build later** (section 6a) | gap measurement (6a) | Estimated: moe ceiling ~3–4% of MoE time from hiding gaps + folding xperm/memset (profiling 60f0c9532eba47aa); attn fa3pre overhead 10–14 µs/call is the upper bound there (a51e23e73c494e56). Not measured in SGLang | `feat/serving-pdl` |
+
+
+**If time remains:** split-KV (row 4), only if H1's shape log shows 1-token (L=1) target steps; ≈0 expected under DFlash.
+
+- The combined per-layer ceiling is decode_layer v7 per-case verify, measured on 1 GPU with no comms (8118212347e94b92):
+  v1 1.55–1.61x, v16 1.25–1.37x, v32 1.19–1.36x. A serving step also has 2 all-reduces/layer, the LM head, the drafter
+  and the scheduler, none of which speeds up, so the real gain is lower.
+- **Spend rule:** each serve check tests one row and its written prediction in NOTES.md. Submit only after a check beats
+  stock at every rung that we can see. The first day: H1 check; if it passes, the H1 submit; and keep one check spare to
+  re-run after a fix.
+
+### 6a. PDL (programmatic dependent launch), candidate H5
+- **Evidence:** moe profiling check 60f0c9532eba47aa (1.489x, v9 routes) found 5 launches per replay (wg g1, wg g2,
+  finalize, xperm, memset). Time outside the two main GEMMs was ~8.5–9 µs: finalize ~3, xperm ~1.5, memset ~1, and
+  **~4.1 µs of gaps between launches**. That is 16% at bs1 and 2–8% at larger bs. In attn check a51e23e73c494e56,
+  the fa3pre route spends ~10–14 µs per call on pre, prepare_varlen, FA3 combine and post (36–44% of sliding verify
+  B16/B32).
+- **What CUDA graphs already remove vs what PDL targets:** SGLang replays decode/verify as full CUDA graphs
+  (`runner/decode_cuda_graph_runner.py:1060`, `full_cuda_graph_backend.py:161`). That removes the **CPU** launch cost
+  (Python + driver per kernel). It does **not** remove the **GPU-side** gap between dependent kernels: kernel N+1 can't
+  start until kernel N has fully drained, its memory flush is done and the new grid is scheduled. The ~4.1 µs above was
+  measured under graph replay, so it is that GPU-side gap. PDL (`cudaLaunchAttributeProgrammaticStreamSerialization`
+  + `griddepcontrol.launch_dependents` / `.wait` in the kernels, sm_90) lets kernel N+1 start its prologue (smem
+  setup, weight-ring prefetch that doesn't depend on N's output) while N's tail runs. It needs the launch attribute set
+  in our load_inline launcher, and graph capture keeps it as a programmatic edge.
+  On the H200 path (Marlin, FA3) stock doesn't use PDL: the `enable_pdl` hits in `ref/sglang` are TRT-LLM/FlashInfer
+  and SM100 paths (`layers/moe/flashinfer_trtllm_moe.py`, `layers/quantization/fp4_utils.py`, ...). PDL only helps
+  between kernels we launch ourselves. Boundaries with stock/sgl-kernel ops (Marlin, FA3, NCCL all-reduce) can't be
+  changed, because their kernels don't execute `griddepcontrol.wait`.
+- **First step (before building anything): measure gaps in a real SGLang step.** Profile one verify step (and one
+  decode step if any occur) under CUDA graphs. Build a per-layer kernel timeline, and sum the gaps against the kernel
+  time, split into gaps between our own kernels (PDL can help) and gaps next to stock ops/all-reduce (PDL can't).
+  How: if serve checks return a profile, read the H1/H2 check's profile at no extra cost. Otherwise use a kernel-track
+  decode_layer profile as a proxy (one layer, one GPU, no comms; before Nov 4), and treat its gap share as an upper
+  bound for the serving step.
+- **Decision rule:** build only if the measured gaps between our own kernels are ≥ ~3% of a verify step's time.
+  Below that, fold xperm/memset into neighbours (no PDL) or drop it.
+- **Position in the order:** after H2. The ceiling (~3–4% of MoE, estimated) is smaller than H1/H2 and comparable to
+  H3, and it needs the H1/H2 kernels in place to have anything to overlap.
+
+## 7. Risks
+1. **Expert memory (biggest).** Keeping Marlin for prefill + our layout for verify means two copies of the experts:
+   28.3 MB/expert x 32 x 60 ≈ 54 GB per GPU each, ~109 GB together on a 141 GB H200 (estimated). That leaves maybe
+   ~20–25 GB for KV, graphs, drafter and activations (vs ~75 GB stock), so the radix cache evicts more prefixes.
+   That means more re-prefill and worse TTFT on multi-turn loads. Full-attn KV ≈ 4 KB/token/GPU (16 layers x 2 heads x
+   64 x 2 x 1 B), sliding ≈ 24 MB/request. H1 must log `max_total_num_tokens` vs stock.
+2. **TTFT gate:** extend stays stock, but (1) can still raise TTFT through cache misses. Startup work happens before
+   ready, so it doesn't count toward TTFT.
+3. **Startup time / judge timeout:** builds ~50–110 s + repack (unmeasured, x60 layers) + self-tests. The judge's
+   startup limit is unknown; read the `okc serve init` rules.
+4. **Shape/layout mismatch:** EP8 vs some other EP size, `sp_active`, SWA pool vs full pool, pa_swa, ragged verify, block
+   size ≠ 8, page size ≠ 1. Each is a route condition with a stock fallback. H1's log confirms which hold.
+5. **CUDA-graph capture:** ops decided by tensor values, or workspace counters not reset across replays, would break
+   capture/replay silently. The self-test runs under capture + replay.
+6. **Determinism/agreement:** the stream-K fixup order (section 5.2). DFlash acceptance drifting with tiny logit changes.
+7. **Patch-size limit:** not binding (210 KB of source today, longest line 154 chars).
+
+## Official prizes and dates
+Sources: the Official Rules PDF (https://openkernelchallenge.dev/terms.pdf, linked from the public `GET /api/v1/rules`,
+rules version 2026-10-22.1), and the public `GET /api/v1/serving` endpoint (no token). Read 2026-10-31. Quotes are exact.
+
+**Prizes (serving track only).** Official Rules §8:
+> "Prizes will be awarded to eligible participants based on performance in the Serving Track"
+> "The total cash prize pool is $100,000 USD, excluding the H200 GPU awarded to the first-place winner. Prizes will be
+> awarded as follows: (i) first place: $50,000 USD and a H200 GPU; (ii) second place: $30,000 USD; (iii) third place:
+> $10,000 USD; (iv) fourth place: $3,000 USD; (v) fifth place: $2,000 USD; and (vi) sixth through tenth places: $1,000
+> USD each."
+> "Meta may, in its sole discretion, consider participants ranked among the top 1,000 on the leaderboard at the
+> conclusion of the Contest for potential employment interviews." (The rules don't say which leaderboard.)
+
+**How winners are picked.** Official Rules §9:
+> "the top twenty-five (25) entries on the serving leaderboard will be rerun at least three (3) times on a separate
+> held-out set of data, alongside stock SGLang on the same set and node. Final placements will be determined based on
+> the median scores of those reruns"
+
+**What the kernel rank is worth.** `okc serve status`:
+> "the top 50 on the overall kernel board when the kernel track closes and its last runs finish go first in the serving
+> queue, every day, for scored and check runs; ties at the last place are all in"
+
+**Dates.**
+- Official Rules §3: "The Contest begins on October 22, 2026 at 11:00 AM Pacific Time ("PT") and ends on November 18,
+  2026 at 11:59 PM PT".
+- `GET /serving`, quoted: "Kernel submissions close Nov 4 at 11:59 pm PT. The serving track opens Nov 5 at noon PT."
+  The serving close is given as `2026-11-20T00:00:00-08:00`. Serving scored runs: `per_day = 1`.
+- **Discrepancy:** the API's serving close (Nov 20 00:00 PT) is later than the rules' contest end (Nov 18 11:59 pm PT).
+  The Official Rules say they prevail over other materials, and that "Sponsor's clock is the official clock". **Plan
+  for Nov 18, 11:59 pm PT as the last day.** This conflict is **unresolved** (as of 2026-10-31).
+
+**Serving workload (from `GET /serving`).** Concurrency 1, 4, 16, 32. Each rung runs 3 reps, except concurrency 32
+(1 rep), with 2 conversations per slot (1 at concurrency 32).
+
+## 8. Needs your decision
+**Decided by the user (2026-10-31):**
+- Expert memory (two copies vs one): **measure first.** Per-GPU expert bytes (Marlin vs our layout) under the real 8xH200
+  parallelism and the KV-cache capacity left at concurrency 1/4/16/32 go in section 7a before any decision.
+- Shape/route logging: **folded into the first MoE serve check (H1).**
+- Split-KV: **dropped from the sequence**; one line kept under "If time remains" in section 6.
+- K1 and K2 (kernel-track checks before Nov 4: padded serving shapes, weight-packing time x60 layers): **approved.**
+- End date: **unresolved conflict** (Nov 18 11:59 pm PT per the Official Rules PDF vs Nov 20 00:00 PT per the API).
+  **Plan for Nov 18.**
+
+**Still open:**
+1. Expert memory strategy, after section 7a's numbers: (a) two copies (Marlin + ours), (b) ours only (prefill MoE at
+   0.51–0.64x of Marlin), or (c) another option the numbers suggest.
+2. Scoring formula weights (throughput vs latency vs TTFT): not in the public API or the rules PDF; confirm on Nov 5.
+3. **Ideas beyond this brief (not planned, not built):**
+   - Route **small extends** (T ≤ ~256, e.g. short follow-up turns on a cached prefix) to moe v9, where it beats Marlin
+     (wins at T ≤ ~256, NOTES row 2). Could cut TTFT on multi-turn loads.
+   - **Prompt-lookup / n-gram drafting** from the request itself (allowed by the rules). Agentic coding repeats code
+     heavily. Potentially larger than any kernel, but it interacts with DFlash. Needs its own study.
+   - **Make the DFlash drafter itself faster** (allowed: same weights). Not profiled yet.
+   - (PDL moved into the plan as H5 / section 6a at the user's request: measure first.)
+   - Changing the CUDA-graph capture bs list to avoid padding at c=4/16/32 (a server_args default, which might count as a
+     config change; rules need checking).
