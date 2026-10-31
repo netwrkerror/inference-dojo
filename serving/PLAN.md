@@ -224,6 +224,103 @@ diff size/line-length checks, and reading.
 6. **Determinism/agreement:** the stream-K fixup order (section 5.2). DFlash acceptance drifting with tiny logit changes.
 7. **Patch-size limit:** not binding (210 KB of source today, longest line 154 chars).
 
+## 7a. Memory budget per GPU (measured inputs, computed)
+Analysis only: no judge run. Paths under `ref/sglang/python/sglang/srt/` are abbreviated `S/`. **[src]** = read from a file at
+a55ab7d5 or from our kernel files. **[est]** = my estimate, with the reason. All sizes in MiB/GiB (1 GiB = 1024 MiB).
+
+### Inputs
+| input | value | where |
+|---|---|---|
+| Parallelism | TP8 attention, EP8 experts (Marlin refuses expert-TP, "Use EP equal to TP") | S/layers/muse_spark_fp4_moe.py:100,134-138; kernels/muse_moe_w4a16/TASK.md:29 **[src]** |
+| Experts | 256 total, 32 local; hidden 4096, expert intermediate 4096 | moe submission.py:68-71; TASK.md:29 **[src]** |
+| MoE layers | 60 of 62 (46 sliding + 16 full attention layers) | attn TASK.md:37-38 (weights 46/16); plan section 2 **[src]** |
+| Native expert tensors per expert | w13 uint8 [8192,2048] = 16 MiB; w2 [4096,2048] = 8 MiB; w13 scales E4M3 [8192,256] = 2 MiB; w2 scales [4096,256] = 1 MiB; plus 2+1 fp32 global scales | S/layers/quantization/muse_spark_nvfp4_moe.py:101-106; decode_layer submission.py:56-61 **[src]** |
+| Marlin copy | int32 repack of the codes (same bytes); scales end as FP8 again (`.to(half)`, then `[:,1::2]` keeps 1 B per scale); global scales bf16 [32]; workspace int32 sms*4 = 528 x 4 B ~ 2 KB per layer. The natives are deleted afterwards | S/layers/quantization/marlin_utils_fp4.py:29-44, 47-58, 382/492 (workspace), 543-564; marlin_utils.py:266-274; muse_spark_nvfp4_moe.py:128-140 **[src]** |
+| Our copy (moe v9, cfg 111) | `_pack_pk(..., tile=512)`: per 128-row block 512 B codes + 64 B scales per 16-row group = 9/8 of the code bytes, so 8192x2048x9/8 = 18 MiB (w13) and 9 MiB (w2) per expert. One packing variant only (`WG_CT = {111: 512}`). Plus `wsp` (132 SMs x 2 x 4 x 128 x 64 x 4 B = 33 MiB) and `cnt` (512 KiB), shared, not per layer | submission_v9.py (main, 56bd2e8) :1863-1864, :1875-1882, :1891-1892, :1899-1900 **[src]** |
+| Dense per GPU (TP8) | qkv_gate bf16 [2304,8192] 36 MiB; o [8192,1024] 16 MiB (all 62 layers). pooler [4096,8192] 64 MiB, unpooler [8192,4096] 64 MiB, router fp32 [256,8192] 8 MiB (replicated, `nn.Linear`, 60 MoE layers) | bf16_proj reference.py:15-20; S/models/muse_spark.py:571-576 **[src]** |
+| KV cache | FP8 E4M3 by default; hybrid SWA pool; page size 1 as scored; 2 KV heads x head 64 per GPU; window 2,048 | S/arg_groups/overrides.py:319-321; attn TASK.md:28-29,37-38; S/model_executor/pool_configurator.py:617-660 **[src]** |
+| SWA pool size | `swa_full_tokens_ratio` default **0.8** (SWA tokens = 0.8 x full tokens, whatever the layer counts) | S/arg_groups/fields/schedule.py:146-158; pool_configurator.py:756-762 **[src]** |
+| KV budget rule | Muse sets `SGLANG_ENABLE_POST_CAPTURE_KV_SIZING=True`: `reserved_mem = 1536 MiB + tp*pp/8*1024 MiB = 2560 MiB`; the KV pool is then sized from the free memory **after weights and graph capture**, minus `total*(1-mem_fraction_static)` = that 2.5 GiB. Static partition (`enable_unified_memory` defaults False) | S/arg_groups/muse_spark_hook.py:23-29; S/arg_groups/memory_hook.py:271-279 (reserve), 156-158 (decode graph max_bs 512 at tp>=4); S/mem_cache/kv_cache_configurator.py:2564-2617; S/model_executor/model_runner_components/kv_pool_runtime.py:58-125; S/arg_groups/fields/memory.py:78 **[src]** |
+| DFlash drafter | shares the target embedding and LM head; its own KV is charged to the same budget at `kv_heads(tp) x (head_dim+v_head_dim) x draft_layers x dtype` per full token; KV dtype follows the target (FP8) | S/models/dflash.py:3, 192-223; S/speculative/dflash_utils.py:151-165; S/model_executor/pool_configurator.py:104-112; S/model_executor/model_runner_components/spec_aux_hidden_state.py:228-275 **[src]**. Drafter layer count and size are in the released config, not in the repo: **[est]** |
+| Workload | contexts ~80K tokens (kernel specs); 220 output tokens; concurrency 1/4/16/32, 2 conversations per slot (1 at c=32), 3 reps (1 at c=32) | attn TASK.md:29; plan section 7 (GET /serving) **[src]**. The "~80K per conversation" figure in the brief comes from the prefill TASK.md, which is not in this checkout; I used the decode/attn spec's "contexts around 80K". |
+
+### 1. Per-GPU expert bytes (60 MoE layers x 32 experts)
+| item | per expert | per layer (x32) | 60 layers | status |
+|---|---|---|---|---|
+| Marlin: codes 24 MiB + scales 3 MiB | 27 MiB (28.3 MB) | 864 MiB | **50.6 GiB** (51,840 MiB) | [src] arithmetic; global scales (60 x 32 x 2 B) and workspace (60 x 2 KB) < 0.1 MiB |
+| Ours (v9): 18 + 9 MiB (codes + scales interleaved) | 27 MiB | 864 MiB | **50.6 GiB** + 33 MiB `wsp` + 0.5 MiB `cnt` | [src] arithmetic from `_pack_pk`; identical to the native bytes (as v2 noted) |
+| **Both** | 54 MiB | 1,728 MiB | **101.3 GiB** | |
+
+- Loading peak: our pack runs in `post_load_weights` while all natives still exist, then Marlin replaces natives layer by
+  layer. So the peak is natives + ours (~101 GiB) + one layer of Marlin temporaries (~1 GiB), about the same as the
+  steady two-copy state, so loading does not OOM before the KV pool is sized (estimated from the order in section 3(a)).
+
+### 2. Everything else per GPU
+| item | GiB | status |
+|---|---|---|
+| Attention weights: 62 x (36 + 16) MiB | 3.15 | [src] arithmetic |
+| pooler + unpooler + router: 60 x (64 + 64 + 8) MiB | 7.97 | [src] arithmetic |
+| Two dense (non-MoE) MLP layers, TP8 | ~0.2 | [est]: `intermediate_size` is not in the repo; assumed ~16K |
+| Embedding + LM head, vocab-sharded | ~0.8 | [est]: vocab not in the repo; assumed ~200K x 8192 x 2 B / 8 each, if not tied |
+| Norms, gates, biases | < 0.01 | [src] shapes (decode_layer submission.py:50-62) |
+| **Dense total** | **~12.1** | |
+| DFlash drafter weights | ~1.5 | [est]: released config not in repo; a small drafter, sharded TP8 |
+| CUDA context + NCCL + allocator slack | ~2.5 | [est] |
+| CUDA graphs (decode max_bs 512 + draft graphs; graph dedup/borrow/precarve are ON) | ~4.0 | [est]: range 2 to 8 GiB; the only measured way is the startup log |
+| KV headroom kept free by SGLang | 2.5 | [src] memory_hook.py:271-279 (1536 + 1024 MiB) |
+| GPU total | 140.4 | [est]: H200 reports ~143,771 MiB (not in the repo) |
+
+### 3. KV capacity left
+Bytes per full-attention token ("cell", SGLang's unit): 16 full layers x 256 B = 4,096 B; SWA 46 layers x 256 B x ratio 0.8 =
+9,421 B; DFlash draft ~5 layers x 256 B = 1,280 B [est: layer count unknown]. **Cell = 14,797 B per full token** (pool_configurator.py:744-762).
+The SWA pool is the larger part of the cell because the ratio is fixed at 0.8, but a running request only needs ~2,048 SWA
+tokens, so most of it is idle at these loads.
+
+Budget = 140.4 - 2.5 (context) - 12.1 (dense) - 1.5 (drafter) - 4.0 (graphs) - 2.5 (headroom) - experts = 117.8 GiB - experts.
+
+| option | experts | KV budget | full-attention KV tokens | conversations of 80.2K tokens (80K + 220) |
+|---|---|---|---|---|
+| (a) stock, Marlin only | 50.6 | 67.2 GiB | **4.88 M** | **~61** |
+| (b) two copies (Marlin + ours) | 101.3 | 16.6 GiB | **1.20 M** | **~15** |
+| (c) ours only (Marlin dropped; prefill uses our MoE at 0.51-0.64x of Marlin) | 50.6 (+33 MiB) | 67.2 GiB | **4.88 M** | **~61** |
+
+One full-MoE-layer duplicate (864 MiB) costs ~61K tokens = 0.76 conversations, so a partial port is linear in layers.
+
+What each concurrency needs (80.2K tokens per active conversation, all must be resident to run):
+| c | active tokens | stock 4.88 M | two copies 1.20 M |
+|---|---|---|---|
+| 1 | 0.08 M | fits (2%) | fits (7%) |
+| 4 | 0.32 M | fits (7%) | fits (27%); the 8 conversations seen (2 per slot) are 0.64 M and fit too |
+| 16 | 1.28 M | fits (26%); 32 conversations = 2.57 M also fit (53%) | **does not fit: 1.28 M > 1.20 M (-6%)** |
+| 32 | 2.57 M | fits (53%) | **does not fit: only ~15 of 32 can run at once (47%)** |
+
+**Where two copies hurt:** c=1 and c=4 no change. **c=16 is on the edge** (needs 1.28 M against 1.20 M; the estimate error alone
+(about +/-5 GiB = +/-0.36 M tokens) decides it), so expect preemption/retraction and re-prefill of 80K contexts on some
+conversations, plus no space left to keep finished conversations' prefixes cached. **c=32 is clearly hurt**: the scheduler
+can run only ~15 conversations at once, and the rest queue or are retracted, with TTFT for the queued ones. Stock keeps
+every one of the 32 conversations cached with room to spare, so two copies also lose the multi-turn prefix reuse that stock
+gets at c=16 and c=32.
+
+### Biggest uncertainties
+1. **Graph memory** (2 to 8 GiB, est). Moves the (b) row between ~0.9 and ~1.6 M tokens (11 to 20 conversations).
+2. **Drafter weights and KV** (unknown layer count). 0 to ~3 GiB, and 0 to ~2 KB/token in the cell (without the draft KV the
+   cell is 13,517 B and every row is 9% larger).
+3. **GPU total, vocab and dense-layer sizes** (est): together about +/-1 GiB.
+4. **Actual conversation length** ("around 80K"): all the "fits" thresholds scale with it.
+5. **The 0.8 SWA ratio.** If the judge's launch args set it differently the cell changes a lot (ratio 0.1 gives a cell of
+   6,554 B and option (b) would hold ~2.7 M tokens = ~34 conversations). Confirm in `okc serve init` launch args and the
+   startup log (`Use sliding window memory pool. full_layer_tokens=..., swa_layer_tokens=...`, pool_configurator.py:~830).
+6. Whether finished conversations stay cached between turns at all in the judge's client (this decides how much more than
+   "active tokens" we need).
+
+### Needs your decision (from 7a; also listed in section 8)
+- **Lower `swa_full_tokens_ratio`** for the serving launch (a default in `S/arg_groups/fields/schedule.py:146-158`, so it might
+  count as a config change; rules need checking). It would give two copies back ~2.2x the KV (cell 14.8 KB to 6.6 KB) and
+  would also help stock-like option (c). It is outside the brief and not planned or built. Needs the minimum SWA pool for
+  c=32 (32 x (2,048 + 8 + page) ~ 66K tokens plus cached tails) checked first.
+- **Partial duplication:** port N MoE layers with a duplicate copy and leave the rest on Marlin (cost 0.76 conversations per
+  layer). Not in the brief.
+
 ## Official prizes and dates
 Sources: the Official Rules PDF (https://openkernelchallenge.dev/terms.pdf, linked from the public `GET /api/v1/rules`,
 rules version 2026-10-22.1), and the public `GET /api/v1/serving` endpoint (no token). Read 2026-10-31. Quotes are exact.
@@ -269,7 +366,7 @@ rules version 2026-10-22.1), and the public `GET /api/v1/serving` endpoint (no t
   **Plan for Nov 18.**
 
 **Still open:**
-1. Expert memory strategy, after section 7a's numbers: (a) two copies (Marlin + ours), (b) ours only (prefill MoE at
+1. Expert memory strategy, after section 7a's numbers (two copies leave ~1.2 M KV tokens vs ~4.9 M stock; c=16 is borderline and c=32 does not fit): (a) two copies (Marlin + ours), (b) ours only (prefill MoE at
    0.51–0.64x of Marlin), or (c) another option the numbers suggest.
 2. Scoring formula weights (throughput vs latency vs TTFT): not in the public API or the rules PDF; confirm on Nov 5.
 3. **Ideas beyond this brief (not planned, not built):**
