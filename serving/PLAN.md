@@ -163,7 +163,7 @@ diff size/line-length checks, and reading.
 |---|---|---|---|---|
 | K1 | moe v9 correct + timed at M = 8x{1,2,3,4,12,16,24,32}; vectorized repack time x60 | moe kernel-track check (prepare-time selftest + PROFILE sweep); **approved by the user 2026-10-31, before Nov 4** | correctness/timing only. v9 per-bs µs at 1/8/16/32/128/256 measured (submit 7495a68cfd584f37) | `feat/moe` worktree |
 | K2 | attn routes correct + timed at L8, B ∈ {1,2,3,4,12,24}, SWA-pool page tables | attn kernel-track check; **approved by the user 2026-10-31, before Nov 4** | correctness/timing only (B4 timing unmeasured today) | `feat/attention-decode` |
-| H1 | **MoE v9 in verify/decode** (Marlin kept for extend/prefill) + startup gate + shape/route logging | K1, local diff checks | Estimated +8–15% decode throughput: experts are 50–67% of a decode_layer case (STATUS_decode), v9 1.504x geomean, 1.10–1.6x per bs. Not measured in serving | `feat/serving-moe-verify` |
+| H1 | **MoE v9 in verify/decode** (measurement config: ours only, one expert copy; see 7b) + startup gate + shape/route logging | K1, local diff checks | Estimated +8–15% decode throughput: experts are 50–67% of a decode_layer case (STATUS_decode), v9 1.504x geomean, 1.10–1.6x per bs. Not measured in serving | `feat/serving-moe-verify` |
 | H2 | + fused sliding/fa3pre attention for verify | K2, H1 passed | Estimated +3–8%: sliding verify 1.25–1.32x, full B1 1.13–1.19x (attn checks 4–9) | `feat/serving-attn-verify` |
 | H3 | + bf16 stream projections at M ≤ 32 | H2 passed | Estimated +1–2% at c=1/4, 0 at c=16/32 (bf16 v12; ~0.5–1.5 µs/call) | `feat/serving-proj` |
 | H5 | **PDL** between our dependent launches (moe g1→g2→finalize, fa3pre pre→FA3→post). **Measure first, build later** (section 6a) | gap measurement (6a) | Estimated: moe ceiling ~3–4% of MoE time from hiding gaps + folding xperm/memset (profiling 60f0c9532eba47aa); attn fa3pre overhead 10–14 µs/call is the upper bound there (a51e23e73c494e56). Not measured in SGLang | `feat/serving-pdl` |
@@ -355,6 +355,38 @@ rules version 2026-10-22.1), and the public `GET /api/v1/serving` endpoint (no t
 **Serving workload (from `GET /serving`).** Concurrency 1, 4, 16, 32. Each rung runs 3 reps, except concurrency 32
 (1 rep), with 2 conversations per slot (1 at concurrency 32).
 
+## 7b. Expert-memory rule (user, 2026-10-31): decide after the first serve check
+Two full copies are **out** (7a: c=32 does not fit). The choice between **ours only** and **partial duplication** is made
+**after** the first MoE serve check (H1), not before.
+
+**H1 runs as "ours only"** (one expert copy in our layout; prefill/extend MoE also through v9, measured at 0.51–0.64x of
+Marlin on the MoE part). This is a coordinator proposal: it keeps stock's KV capacity and measures the worst-case prefill
+cost directly.
+
+**H1 must also log** (added to its plan):
+1. **Prefill vs verify time split:** the share of GPU time in prefill/extend steps vs verify/decode steps, per
+   concurrency rung.
+2. **TTFT vs the 2x gate:** TTFT p50/p90 per rung, ours vs stock's median from `GET /serving/leaderboard`.
+3. **Prefix-cache hit rate** per rung (SGLang's radix-cache hit stats from the server log).
+4. **The three memory unknowns from the startup log:**
+   - CUDA-graph memory;
+   - DFlash drafter weights and KV;
+   - the sliding-window KV ratio in effect (`swa_full_tokens_ratio`), plus the KV pool size actually allocated.
+
+**Decision rule** (applied to H1's log):
+- **Prefill share small AND TTFT well under the 2x gate at every rung → ours only.**
+- **Otherwise → partial duplication:** keep Marlin copies for N MoE layers (prefill uses Marlin on those layers), sized
+  so c=32 still fits with a margin:
+
+      N_max = floor( (KV_pool_measured − 1.2 × tokens_c32 × cell_bytes_measured) / bytes_per_duplicated_layer )
+
+  where `tokens_c32` is the active full-attention tokens at c=32 (7a: ~2.57 M) and `bytes_per_duplicated_layer` is
+  864 MiB (7a, exact). The 1.2 is a 20% margin, a coordinator choice. With 7a's *estimates* (pool 67.2 GiB, cell
+  14,797 B) this gives N_max ≈ floor((67.2 − 1.2 × 35.4) / 0.844) ≈ **29 of 60 layers**. Recompute from measured
+  numbers before building.
+- **Which layers to duplicate:** the ones where Marlin's prefill advantage is largest. Measure per-layer prefill MoE time
+  from H1's profile if available. Otherwise duplicate uniformly; all MoE layers have the same shape.
+
 ## 8. Needs your decision
 **Decided by the user (2026-10-31):**
 - Expert memory (two copies vs one): **measure first.** Per-GPU expert bytes (Marlin vs our layout) under the real 8xH200
@@ -366,8 +398,7 @@ rules version 2026-10-22.1), and the public `GET /api/v1/serving` endpoint (no t
   **Plan for Nov 18.**
 
 **Still open:**
-1. Expert memory strategy, after section 7a's numbers (two copies leave ~1.2 M KV tokens vs ~4.9 M stock; c=16 is borderline and c=32 does not fit): (a) two copies (Marlin + ours), (b) ours only (prefill MoE at
-   0.51–0.64x of Marlin), or (c) another option the numbers suggest.
+1. Expert memory strategy: **two full copies are out; ours only vs partial duplication is decided after H1 by the rule in 7b.**
 2. Scoring formula weights (throughput vs latency vs TTFT): not in the public API or the rules PDF; confirm on Nov 5.
 3. **Ideas beyond this brief (not planned, not built):**
    - Route **small extends** (T ≤ ~256, e.g. short follow-up turns on a cached prefix) to moe v9, where it beats Marlin
