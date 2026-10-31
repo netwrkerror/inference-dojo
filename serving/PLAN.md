@@ -387,6 +387,27 @@ cost directly.
 - **Which layers to duplicate:** the ones where Marlin's prefill advantage is largest. Measure per-layer prefill MoE time
   from H1's profile if available. Otherwise duplicate uniformly; all MoE layers have the same shape.
 
+## 7c. Sliding-window KV ratio (`swa_full_tokens_ratio`): allowed? Not established (2026-10-31)
+Checked: the Official Rules PDF (all sections; §1–16 are legal terms, nothing on patch content or server config), and
+the public `GET /api/v1/serving` rules (the machine-readable Technical Rules; the `/rules` web page is JS-rendered and
+unreadable here). Relevant quotes from `GET /serving` `rules.summary`:
+- "a unified diff (git diff) against the base commit, changing only files under python/sglang/"
+- "only source files (.py, .cu, .cuh, .h, .hpp, .c, .cc, .cpp, .json); no renames, mode changes or binary patches"
+- "the model must stay the model: 8 routed experts per token, the 2,048-token window, every norm"
+- "nothing below stock's precision: ..."
+
+**Finding:** nothing addresses server launch arguments or memory-pool defaults, either way.
+- Mechanically, a default in `python/sglang/srt/server_args.py` is inside the allowed prefix and file types.
+- The ratio sizes the sliding-window KV *pool*; it does not change the 2,048-token window.
+- But it is not explicitly allowed. We don't know whether the judge passes its own launch args, which would override a
+  changed default. And a memory knob tuned to the benchmark's concurrency may read as tuning to the benchmark rather
+  than an upstreamable speedup (our own integrity bar).
+
+**Status: NOT allowed for planning** until the organizers confirm. Nothing in this plan depends on it. Organizer
+question (for the user to post): *"For the serving track: may a patch change SGLang memory-pool defaults such as
+`swa_full_tokens_ratio` (the sliding-window KV pool size, not the 2,048-token window itself), and does the judge launch
+the server with its own fixed arguments that would override such defaults?"*
+
 ## 8. Needs your decision
 **Decided by the user (2026-10-31):**
 - Expert memory (two copies vs one): **measure first.** Per-GPU expert bytes (Marlin vs our layout) under the real 8xH200
