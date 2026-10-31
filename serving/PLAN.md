@@ -127,6 +127,11 @@ The target model then (almost) never runs a 1-token decode.
   Use one shared `TORCH_EXTENSIONS_DIR` on local disk. Assume a cold cache on every judge run.
 - **Weight repack for 60 layers x 32 experts is not measured.** v9 packs per expert in a Python loop
   (`_wg_prepare`). Vectorize it across experts and time it in a kernel-track check (one layer x60) before any serve check.
+- **Packing placement (user, 2026-10-31):** pack **layer by layer at weight-load time** (in the model's `post_load_weights`
+  path, one MoE layer at a time, freeing each layer's scratch before the next). This happens **before SGLang sizes the
+  KV pool**, so the ~1.33 GB per-layer transient (K1: 0.906 GB packed output + ~0.42 GB scratch) never overlaps the pool.
+  Measured cost (K1 `c03cf20680254866`): 124 ms/layer → **~7.4 s for 60 layers**, GPU-bound. Left as is (user); a custom
+  packing kernel would save < 2 s. Do not keep the original NVFP4 tensors after packing (ours only: one copy).
 - **On failure** (compile error, self-test mismatch, OOM while packing): log once, set the route flag off, and free the
   packed tensors. Stock path, server still starts.
 - **CUDA graphs:** capture goes through `runner/decode_cuda_graph_runner.py` `capture()` (:1060) → `capture_one_shape`
@@ -163,8 +168,8 @@ diff size/line-length checks, and reading.
 |---|---|---|---|---|
 | K1 | moe v9 correct + timed at M = 8x{1,2,3,4,12,16,24,32}; vectorized repack time x60 | moe kernel-track check (prepare-time selftest + PROFILE sweep); **approved by the user 2026-10-31, before Nov 4** | correctness/timing only. v9 per-bs µs at 1/8/16/32/128/256 measured (submit 7495a68cfd584f37) | `feat/moe` worktree |
 | K2 | attn routes correct + timed at L8, B ∈ {1,2,3,4,12,24}, SWA-pool page tables | attn kernel-track check; **approved by the user 2026-10-31, before Nov 4** | correctness/timing only (B4 timing unmeasured today) | `feat/attention-decode` |
-| H1 | **MoE v9 in verify/decode** (measurement config: ours only, one expert copy; see 7b) + startup gate + shape/route logging | K1, local diff checks | Estimated +8–15% decode throughput: experts are 50–67% of a decode_layer case (STATUS_decode), v9 1.504x geomean, 1.10–1.6x per bs. Not measured in serving | `feat/serving-moe-verify` |
-| H2 | + fused sliding/fa3pre attention for verify | K2, H1 passed | Estimated +3–8%: sliding verify 1.25–1.32x, full B1 1.13–1.19x (attn checks 4–9) | `feat/serving-attn-verify` |
+| H1 | **MoE v9 in verify/decode** (measurement config: ours only, one expert copy; see 7b) + startup gate + shape/route logging | K1, local diff checks | **Estimated layer-level ceiling ×1.13 (11.5–11.8% of layer time), per rung ×1.25/1.08/1.10/1.11 at c=1/4/16/32** (6b; K1 c03cf20680254866 + decode_layer stock times 8c52e035a7f04d7d) | `feat/serving-moe-verify` |
+| H2 | + fused sliding/fa3pre attention for verify | K2, H1 passed | **Estimated layer-level ceiling ×1.02 (2.0–2.2%), per rung ×1.034/1.023/1.014/1.010** (6b; K2 73b6ca26f6b743fc) | `feat/serving-attn-verify` |
 | H3 | + bf16 stream projections at M ≤ 32 | H2 passed | Estimated +1–2% at c=1/4, 0 at c=16/32 (bf16 v12; ~0.5–1.5 µs/call) | `feat/serving-proj` |
 | H5 | **PDL** between our dependent launches (moe g1→g2→finalize, fa3pre pre→FA3→post). **Measure first, build later** (section 6a) | gap measurement (6a) | Estimated: moe ceiling ~3–4% of MoE time from hiding gaps + folding xperm/memset (profiling 60f0c9532eba47aa); attn fa3pre overhead 10–14 µs/call is the upper bound there (a51e23e73c494e56). Not measured in SGLang | `feat/serving-pdl` |
 
@@ -177,6 +182,34 @@ diff size/line-length checks, and reading.
 - **Spend rule:** each serve check tests one row and its written prediction in NOTES.md. Submit only after a check beats
   stock at every rung that we can see. The first day: H1 check; if it passes, the H1 submit; and keep one check spare to
   re-run after a fix.
+
+### 6b. H1/H2 estimates from K1/K2, weighted by the concurrency mix (2026-10-31)
+**Method:**
+- At concurrency c, a DFlash verify step has B = c requests × 8 tokens, so MoE sees M = 8c tokens per GPU.
+- **H1 saving** = best-Marlin µs − v9 µs at M (K1 `c03cf20680254866`, raw cold-L2 µs, agent's routing).
+- **H2 saving** = (46 × sliding saving + 16 × full saving) / 62, using v4 vs the full stock path at L=8 (K2
+  `73b6ca26f6b743fc`). B16 uses K2's B12 numbers and B32 uses B24's (both proxies).
+- **Divided by:** the stock per-layer time, layer-weighted 46 sliding / 16 full, from decode_layer's verify cases
+  (judge `baseline_ns`, check `8c52e035a7f04d7d`): v1 267.6/273.2 µs, v16 514.6/693.5, v32 693.4/1066.3. c=4 has no
+  decode_layer case, so it's interpolated linearly in batch between B1 and B16 (estimate).
+
+| c | M | stock layer µs | H1 saving µs | H1 | H2 saving µs | H2 | H1+H2 |
+|---|---|---|---|---|---|---|---|
+| 1 | 8 | 269.0 | 54.5 | 20.3% (×1.254) | 8.9 | 3.3% (×1.034) | ×1.309 |
+| 4 | 32 | 327.4 (est.) | 23.9 | 7.3% (×1.079) | 7.4 | 2.3% (×1.023) | ×1.106 |
+| 16 | 128 | 560.8 | 49.0 | 8.7% (×1.096) | 7.7 | 1.4% (×1.014) | ×1.112 |
+| 32 | 256 | 789.6 | 75.9 | 9.6% (×1.106) | 7.6 | 1.0% (×1.010) | ×1.118 |
+
+**Weighted over the mix:**
+- **Equal weight per rung:** H1 11.5% (×1.130), H2 2.0% (×1.020), both ×1.155.
+- **Weighted by the API's reps** (3, 3, 3, 1 for c = 1, 4, 16, 32): H1 11.8% (×1.134), H2 2.2% (×1.022), both ×1.163.
+
+The real scoring formula is unknown.
+
+**These are layer-level ceilings, not serving gains.** A serving step also has 2 all-reduces per layer, the LM head, the
+DFlash drafter and the scheduler, none of which speeds up. And "ours only" (7b) makes the prefill MoE slower (0.51–0.64x
+of Marlin), which isn't counted here. **H2 is small** (≈1–3%): v4's sliding route is slower than FA3 alone and wins only
+by fusing stock's QK-norm / cache store / norm-gate launches.
 
 ### 6a. PDL (programmatic dependent launch), candidate H5
 - **Evidence:** moe profiling check 60f0c9532eba47aa (1.489x, v9 routes) found 5 launches per replay (wg g1, wg g2,
