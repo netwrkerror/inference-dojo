@@ -109,9 +109,28 @@ When a speedup looks too good, assume a bug or a rule violation until proven oth
 - Never commit secrets: the `okc` login token, API keys, or anything under `ref/`.
 
 ## Commands
-- `okc problems`: problems and today's remaining budget
-- `okc init <problem>`: create submission.py + baseline.py
-- `okc check`: correctness + timing, unscored
-- `okc serve check`: serving check run
-- `okc withdraw <job>`: withdraw a run
-(Run `okc --help` for exact submit syntax and paste it here once known.)
+Run from the problem's folder (e.g. `kernels/muse_bf16_proj/`). `okc help <command>` shows options.
+
+Kernels
+- `okc problems`: list problems and today's remaining budget
+- `okc show <problem>`: describe a problem (shapes, spec)
+- `okc init <problem> [dir]`: write starter, spec and AGENTS.md
+- `okc check <problem> <file>`: full test + timing, **unscored**. Always run before submit.
+- `okc submit <problem> <file>`: test + timing, **scored** (goes on the board)
+- `okc status <job>` / `okc jobs`: a run's result / recent runs
+- `okc leaderboard [problem]`: overall board, or one problem's
+- `okc withdraw <job>`: take a run off its board
+- Add `--no-wait` to return immediately, `--json` for machine-readable output.
+
+Serving (from Nov 5)
+- `okc serve init [dir]`: fetch the pinned SGLang + patch rules
+- `okc serve diff [dir]`: write the patch to patch.diff
+- `okc serve check <patch.diff>`: one short rung, unscored (3/day)
+- `okc serve submit <patch.diff>`: full 8×H200 run, scored (1/day)
+- `okc serve status [job]` / `okc serve jobs` / `okc serve leaderboard`
+
+Never write the output of `okc api token` into any file, log or commit.
+
+## Challenge-provided files
+`okc init` writes an `AGENTS.md` and a spec into each problem folder. **Read them before working on that problem.**
+They are the organizers' official guidance; where they conflict with this file, the official rules win.
