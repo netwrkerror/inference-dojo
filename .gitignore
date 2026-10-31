@@ -27,3 +27,6 @@ STATUS_moe.md
 # per-run agent notes (attn worktree)
 NOTES_attn.md
 STATUS_attn.md
+# decode run notes/status (local only)
+NOTES_decode.md
+STATUS_decode.md
