@@ -17,6 +17,9 @@ import types
 from typing import TypedDict
 
 import torch
+import os
+import re
+import tempfile
 from sgl_kernel.scalar_type import scalar_types
 
 from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -30,7 +33,7 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_nvfp4_la
 
 from nvfp4 import dequantize
 
-PROFILE = False  # diagnostics in prepare(); must be False in anything submitted
+PROFILE = True  # diagnostics in prepare(); must be False in anything submitted
 # custom config per bs (scored shapes); other bs use _pick_cfg. Fallback when the custom path
 # is unavailable: SGLang Marlin, with block_size_m=16 at bs >= 128 (check 1 sweep).
 ROUTE = {1: 111, 8: 111, 16: 111, 32: 111, 128: 111, 256: 111}
@@ -819,6 +822,33 @@ def _base_fn(data, state, bsm=None):
 # ----------------------------------------------------------------------------------------
 # prepare / kernel_fn
 # ----------------------------------------------------------------------------------------
+_KEEP = tempfile.mkdtemp(prefix="okc_keep_") if PROFILE else ""
+
+
+def _sass_report(d):
+    """PROFILE only: opcode histogram (low 12 bits of each 128-bit SASS word) of the kept sm_90a cubin."""
+    import glob, struct, collections
+    for path in glob.glob(os.path.join(d, "*.cubin")):
+        b = open(path, "rb").read()
+        shoff = struct.unpack_from("<Q", b, 0x28)[0]
+        shent, shnum, shstr = struct.unpack_from("<HHH", b, 0x3A)
+        secs = [struct.unpack_from("<IIQQQQ", b, shoff + i * shent) for i in range(shnum)]
+        so = secs[shstr][4]
+        for (n, _t, _f, _a, off, size) in secs:
+            e = b.index(b"\0", so + n)
+            name = b[so + n:e].decode()
+            if not name.startswith(".text.") or "wg_kernel" not in name:
+                continue
+            args = ",".join(re.findall(r"Li(\d+)E", name))
+            ops = [struct.unpack_from("<Q", b, off + 16 * k)[0] & 0xFFF for k in range(size // 16)]
+            h = collections.Counter(ops)
+            print(f"[sass] {args} n={len(ops)} " + " ".join(f"{k:03x}:{v}" for k, v in h.most_common(28)), flush=True)
+            hm = [i for i, o in enumerate(ops) if (o & 0x1FF) == 0x03C]
+            if hm and args.startswith("1,") and args.split(",")[4] == "0":
+                lo, hi = max(0, hm[0] - 260), min(len(ops), hm[min(len(hm) - 1, 15)] + 40)
+                print(f"[sassq] {args} hmma@{hm[:40]} seq[{lo}:{hi}]=" + ".".join(f"{o:03x}" for o in ops[lo:hi]), flush=True)
+
+
 def prepare(weights):
     t0 = time.time()
     device = weights["w13"].device
@@ -844,13 +874,25 @@ def prepare(weights):
     try:
         t1 = time.time()
         from torch.utils.cpp_extension import load_inline
-        state["ext"] = load_inline(
-            name="moe_w4a16_v6", cpp_sources=CPP_DECL,
-            cuda_sources=CUDA_SRC + WG_HEAD + _wgmma_decls(tuple(range(8, 129, 8))) + _wgmma_ss_decls(tuple(range(8, 129, 8))) + WG_BODY,
-            functions=["moe_gemm", "moe_finalize", "moe_attrs", "moe_wg", "moe_wg_attrs", "moe_xperm"],
-            extra_cuda_cflags=["-O3", "-std=c++20", "-gencode=arch=compute_90a,code=sm_90a", "-lineinfo"]
-            + (["-Xptxas=-v"] if PROFILE else []),
-            verbose=PROFILE)
+        def _build(extra, tag):
+            return load_inline(
+                name="moe_w4a16_v7" + tag, cpp_sources=CPP_DECL,
+                cuda_sources=CUDA_SRC + WG_HEAD + _wgmma_decls(tuple(range(8, 129, 8))) + _wgmma_ss_decls(tuple(range(8, 129, 8))) + WG_BODY,
+                functions=["moe_gemm", "moe_finalize", "moe_attrs", "moe_wg", "moe_wg_attrs", "moe_xperm"],
+                extra_cuda_cflags=["-O3", "-std=c++20", "-gencode=arch=compute_90a,code=sm_90a", "-lineinfo"] + extra,
+                verbose=PROFILE)
+        if PROFILE:
+            try:
+                state["ext"] = _build(["-Xptxas=-v", "-keep", "-keep-dir=" + _KEEP], "k")
+                try:
+                    _sass_report(_KEEP)
+                except Exception as exc:  # noqa: BLE001
+                    print("[sass] report failed:", str(exc)[:500], flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print("[sass] keep build failed, rebuilding without -keep:", str(exc)[-1500:], flush=True)
+                state["ext"] = _build(["-Xptxas=-v"], "")
+        else:
+            state["ext"] = _build([], "")
         print(f"[prep] compiled {time.time() - t1:.1f}s", flush=True)
         t1 = time.time()
         state["custom"] = _custom_prepare(weights, 0, 32)
@@ -1057,7 +1099,7 @@ def _sweep(weights, state):
         if bs <= 32:
             res["c10"] = _time_graph(lambda d: _custom_fn(d, state, 10), data, flush)
         if True:
-            for c in list(WG_CFGS):
+            for c in list(WG_CFGS) + [c for c in WG_DBG if c not in WG_INSTR]:
                 if (c in WG_DBG or c in state["good"]) and bs <= CFG_MAX_M.get(c, 0):
                     res[f"g{c}"] = _time_graph(lambda d, c=c: _custom_fn(d, state, c, stop=1), data, flush)
         g1 = [k for k in res if k.startswith("g") and int(k[1:]) in WG_CFGS]
@@ -1065,16 +1107,29 @@ def _sweep(weights, state):
             c = int(k[1:])
             res[f"c{c}"] = _time_graph(lambda d: _custom_fn(d, state, c), data, flush)
         if bs in (1, 32, 256):
-            for c in WG_DBG:
-                dbg = state["wg"]["wsp"][6 * 1024 * 1024: 6 * 1024 * 1024 + 20].view(torch.int64)
+            for c in WG_INSTR:
+                dbg = state["wg"]["wsp"][6 * 1024 * 1024: 6 * 1024 * 1024 + 2 * 162].view(torch.int64)
                 dbg.zero_()
                 _custom_fn(data, state, c, stop=1)
                 torch.cuda.synchronize()
-                v = dbg.tolist()
+                w = dbg.view(162)[:160].view(16, 10).tolist()
+                v = [sum(r[k] for r in w) for k in range(10)]
                 nb = max(v[8], 1)
                 names = ("wfull", "xfull", "lds", "wgwait", "dq", "mma", "drain", "epi")
                 print(f"[clk] bs={bs} wg{c} warps={v[9]} blocks/warp={v[8] / max(v[9], 1):.1f} clk/block: " +
                       " ".join(f"{n}={v[k] / nb:.0f}" for k, n in enumerate(names)), flush=True)
+                # per consumer warp (wq = warp-4; SMSP = wq%4, warpgroup = wq//4): wfull | dq+mma | total per block
+                per = []
+                for q in range(16):
+                    b = max(w[q][8], 1)
+                    per.append((w[q][0] / b, (w[q][4] + w[q][5]) / b, sum(w[q][:8]) / b))
+                print(f"[clkw] bs={bs} wg{c} wfull/compute/total per wq: " +
+                      " ".join(f"{q}:{a:.0f}/{m:.0f}/{t:.0f}" for q, (a, m, t) in enumerate(per)), flush=True)
+                sm = [sum(per[q][0] for q in range(j, 16, 4)) / 4 for j in range(4)]
+                wgs = [sum(per[q][0] for q in range(4 * j, 4 * j + 4)) / 4 for j in range(4)]
+                pv = dbg.view(162)[160:].tolist()
+                print(f"[clkw] bs={bs} wg{c} wfull by SMSP {[round(x) for x in sm]} by WG {[round(x) for x in wgs]} "
+                      f"producer wempty-wait clk/stage={pv[0] / max(pv[1], 1):.0f}", flush=True)
         txt = " ".join(f"{k}={v:.1f}" for k, v in res.items())
         print(f"[sweep] bs={bs} local={int(cnt.sum())} distinct={nd} maxcnt={int(cnt.max())} "
               f"MB={nd * per_expert / 1e6:.0f} | {txt}", flush=True)
@@ -1157,6 +1212,12 @@ DEVI bool mbar_try(uint32_t a, uint32_t par) {
   return ok != 0;
 }
 DEVI void mbar_wait(uint32_t a, uint32_t par) { while (!mbar_try(a, par)) {} }
+DEVI bool mbar_test(uint32_t a, uint32_t par) {   // non-blocking probe (RG producer polls several barriers)
+  uint32_t ok;
+  asm volatile("{\n.reg .pred p;\nmbarrier.test_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
+               : "=r"(ok) : "r"(a), "r"(par) : "memory");
+  return ok != 0;
+}
 DEVI void bulk_g2s_ef(uint32_t dst, const void* src, uint32_t bytes, uint32_t mbar, uint64_t pol) {
   asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n"
                :: "r"(dst), "l"(src), "r"(bytes), "r"(mbar), "l"(pol) : "memory");
@@ -1241,7 +1302,7 @@ struct P {
   int local_start;
 };
 
-template <int NT, int CW, int AM, int RING> struct WCfg {
+template <int NT, int CW, int AM, int RING, int G = 1> struct WCfg {
   static constexpr int XKB = AM == 2 ? 1 : 2;            // k64 blocks per X stage
   static constexpr int XST = NT * 128 * XKB;
   // RING: 0 = 6 W stages + 96 KB X ring; 1 = 10 W stages + 24 KB X; 2 = 9 W stages + 32 KB X
@@ -1249,7 +1310,7 @@ template <int NT, int CW, int AM, int RING> struct WCfg {
   static constexpr int SX = XR / XST;
   static constexpr int SWN = AM == 1 ? 5 : (RING == 1 ? 10 : RING == 2 ? 9 : SW);              // W ring stages
   static constexpr int AB = AM == 1 ? CW * 2 * 8192 : 0;      // SS: per-WG double-buffered bf16 A tile (64 x 64)
-  static constexpr int FIXED = SWN * WST + XR + AB + (2 * SWN + 2 * SX) * 8 + NMISC * 4;
+  static constexpr int FIXED = SWN * WST + XR + AB + (2 * G * SWN + 2 * SX) * 8 + NMISC * 4;   // G: W release groups
 };
 
 DEVI void wg_bar(int id) { asm volatile("bar.sync %0, 128;\n" :: "r"(id) : "memory"); }
@@ -1273,7 +1334,7 @@ __global__ void __launch_bounds__(256) xperm_kernel(const uint32_t* __restrict__
 // gathers), then CW consumer warpgroups of 64 weight rows each. Work item = (expert, token chunk, CW*64-row tile);
 // stream-K: the items' W stages (units) are split evenly over the grid; split items are summed by their last segment.
 // PK: K-permuted packing (one scale pair per lane per k64). DBG (timing only): 3 = no HBM weight traffic.
-template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT>
+template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT, int RG, int DQ>
 __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   constexpr int NTH = 128 + CW * 128;
   constexpr int ROWS = CW * 64 * MW;          // MW m16 tiles per consumer warp (MW > 1 only for mma.sync)
@@ -1282,7 +1343,8 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   constexpr int KBS = 4 / NSUB;               // k64 blocks per W stage (18 KB)
   constexpr int NWS = 64 / KBS;               // W stages (units) per item
   constexpr int SUBB = KBS * 4608;            // bytes per 128-row subtile per stage
-  using WC = WCfg<NT, CW, AM, RING>;
+  using WC = WCfg<NT, CW, AM, RING, RG ? 4 : 1>;
+  constexpr int NG = RG ? 4 : 1;               // W release groups (RG 1: per warpgroup, 2: per SMSP)
   constexpr int XST = WC::XST;
   constexpr int SX = WC::SX;
   constexpr int SW = WC::SWN;
@@ -1290,14 +1352,16 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   constexpr int NA = NT / 2;
   constexpr int XKB = WC::XKB;
   static_assert(!CT || AM == 2, "CT layout only wired for the mma.sync path");
+  static_assert(!RG || (CT && AM == 2 && NSUB == 4 && (DBG == 0 || DBG == 4)), "RG needs CT, mma.sync, 1 k64/stage");
+  static_assert(DBG < 5 || (AM == 2 && !RG), "DBG 5/6 only wired for the shared-ring mma.sync path");
   static_assert(KBS >= 1 && KBS % XKB == 0 && (AM == 2 || MW == 1) && (AM != 2 || PK), "bad wg config");
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sw = smem;
   uint8_t* sx = smem + SW * WST;
   uint8_t* sa = sx + WC::XR;
   uint64_t* wfull = reinterpret_cast<uint64_t*>(sa + WC::AB);
-  uint64_t* wempty = wfull + SW;
-  uint64_t* xfull = wempty + SW;
+  uint64_t* wempty = wfull + NG * SW;
+  uint64_t* xfull = wempty + NG * SW;
   uint64_t* xempty = xfull + SX;
   int* s_cnt = reinterpret_cast<int*>(xempty + SX);
   int* s_start = s_cnt + 32;
@@ -1311,7 +1375,7 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   unsigned* s_bits = reinterpret_cast<unsigned*>(s_list + npairs);
 
   if (tid == 0) {
-    for (int s = 0; s < SW; ++s) { mbar_init(su32(wfull + s), 1); mbar_init(su32(wempty + s), NCW); }
+    for (int s = 0; s < NG * SW; ++s) { mbar_init(su32(wfull + s), 1); mbar_init(su32(wempty + s), NCW / NG); }
     for (int s = 0; s < SX; ++s) { mbar_init(su32(xfull + s), 96); mbar_init(su32(xempty + s), NCW); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
@@ -1389,18 +1453,69 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
 
   if (warp == 0) {
     // ---------------- weight producer ----------------
-    if (lane == 0) {
+    if (RG && lane == 0) {
+      // RG: 4 release groups, each owns one contiguous WST/4 slice of every stage (its 8 m16 tiles) with its own
+      // full/empty barriers. Poll all groups' empty barriers; refill a group's slice as soon as its 4 warps release
+      // it, independent of the other groups (a slow group no longer holds back the fast groups' refills).
+      constexpr int SUB = WST / 4;
       uint64_t pol;
       asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
-      int slot = 0;
+      const int N = u1 - u0;
+      int n[4], slot[4], it[4];
+      uint32_t ph[4];
+      const uint8_t* base[4];
+#pragma unroll
+      for (int c = 0; c < 4; ++c) { n[c] = 0; slot[c] = 0; ph[c] = 0; it[c] = -1; base[c] = p.W; }
+      for (;;) {
+        bool prog = false, all = true;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          if (n[c] < N) {
+            all = false;
+            if (mbar_test(su32(wempty + c * SW + slot[c]), ph[c] ^ 1)) {
+              const int u = u0 + n[c], item = u / NWS, st = u - item * NWS;
+              if (item != it[c]) {
+                int e, ch, tile;
+                decode(item, e, ch, tile);
+                it[c] = item;
+                base[c] = p.W + ((size_t)e * (MODE == 1 ? 64 : 32) + (size_t)tile * NSUB) * (64 * 4608);
+              }
+              mbar_expect_tx(su32(wfull + c * SW + slot[c]), SUB);
+              bulk_g2s_ef(su32(sw + slot[c] * WST + c * SUB), base[c] + (size_t)st * WST + c * SUB, SUB,
+                          su32(wfull + c * SW + slot[c]), pol);
+              if (++slot[c] == SW) { slot[c] = 0; ph[c] ^= 1; }
+              ++n[c];
+              prog = true;
+            }
+          }
+        }
+        if (all) break;
+        if (!prog) __nanosleep(20);
+      }
+    } else if (!RG && lane == 0 && DBG != 6) {
+      constexpr bool STREAM = DBG == 5 || DBG == 7 || DBG == 8;   // 7/8: producer only (pure weight stream)
+      // DBG 5: consumers never wait for weights (ungated); the producer only waits for its own previous copy into
+      // a slot, so it streams at the HBM rate. DBG 6: no producer at all. Both timing-only (garbage data).
+      uint64_t pol;
+      if (DBG == 8) asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;\n" : "=l"(pol));
+      else asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+      int slot = 0, nst = 0;
       uint32_t ph = 0;
+      long long pw = 0;
       for (int u = u0; u < u1;) {
         const int item = u / NWS, s0 = u - item * NWS, s1 = min(NWS, s0 + (u1 - u));
         int e, ch, tile;
         decode(item, e, ch, tile);
         const uint8_t* src = p.W + ((size_t)e * (MODE == 1 ? 64 : 32) + (size_t)tile * NSUB) * (64 * 4608);
         for (int s = s0; s < s1; ++s) {
-          mbar_wait(su32(wempty + slot), ph ^ 1);
+          const long long t0 = DBG == 4 ? clock64() : 0;
+          if (STREAM) {
+            if (nst >= SW) mbar_wait(su32(wfull + slot), ph ^ 1);
+          } else {
+            mbar_wait(su32(wempty + slot), ph ^ 1);
+          }
+          if (DBG == 4) pw += clock64() - t0;
+          ++nst;
           if (DBG == 3) {
             mbar_arrive(su32(wfull + slot));
           } else {
@@ -1418,7 +1533,17 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
         }
         u += s1 - s0;
       }
+      if (STREAM) {   // drain: never exit with bulk copies still landing in smem
+        for (int i = max(0, nst - SW); i < nst; ++i) mbar_wait(su32(wfull + i % SW), (i / SW) & 1);
+      }
+      if (DBG == 4) {
+        unsigned long long* dbg = reinterpret_cast<unsigned long long*>(p.wsp + 6 * 1024 * 1024);
+        atomicAdd(dbg + 160, (unsigned long long)pw);
+        atomicAdd(dbg + 161, (unsigned long long)nst);
+      }
     }
+  } else if (DBG >= 7) {
+    // producer-only stream probe: no activation gather, no consumers
   } else if (warp < 4) {
     // ---------------- activation producers: gather token rows, 128 K per stage ----------------
     const int xt = tid - 32;
@@ -1455,6 +1580,12 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
     const int cw = (warp >> 2) - 1;
     const int wq = warp - 4;                  // consumer warp index
     const int wtid = tid & 127;
+    // RG 2: group = SMSP (warp % 4); remap warp -> m16 tiles so each group's rows are one contiguous slice
+    const int wr = RG == 2 ? ((wq & 3) * 4 + (wq >> 2)) : wq;
+    const int grp = RG == 1 ? cw : RG == 2 ? (wq & 3) : 0;
+    uint64_t* const wf = wfull + grp * SW;
+    uint64_t* const we = wempty + grp * SW;
+    constexpr bool WGATE = DBG != 5 && DBG != 6;   // DBG 5/6: consumers ignore the W ring (timing only)
     float acc[MW][NA];
     uint32_t A[2][4][4];
     unsigned long long tb[8] = {0, 0, 0, 0, 0, 0, 0, 0};   // DBG4: clock64 buckets
@@ -1491,14 +1622,14 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
         auto load_codes = [&](int kk) {
 #pragma unroll
           for (int m = 0; m < MW; ++m) {
-            const int mi = wq * MW + m;
+            const int mi = wr * MW + m;
             const uint8_t* blk = CT ? sw + wslot * WST + kk * (NSUB * 4608) + mi * 576
                                     : sw + wslot * WST + (mi >> 3) * SUBB + kk * 4608 + (mi & 7) * 576;
             qn[m] = *reinterpret_cast<const uint4*>(blk + lane * 16);
             sn[m] = *reinterpret_cast<const uint16_t*>(blk + 512 + lane * 2);
           }
         };
-        mbar_wait(su32(wfull + wslot), wph);
+        if (WGATE) mbar_wait(su32(wf + wslot), wph);
         load_codes(0);
         int kk = 0;
         for (int bi = 0; bi < nblk_seg; ++bi) {
@@ -1510,11 +1641,11 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
           if (kn == KBS) {
             kn = 0;
             __syncwarp();
-            if (lane == 0) mbar_arrive(su32(wempty + wslot));
+            if (WGATE && lane == 0) mbar_arrive(su32(we + wslot));
             if (++wslot == SW) { wslot = 0; wph ^= 1; }
           }
           if (bi + 1 < nblk_seg) {
-            if (kn == 0) mbar_wait(su32(wfull + wslot), wph);
+            if (WGATE && kn == 0) mbar_wait(su32(wf + wslot), wph);
             load_codes(kn);
           }
           ts(0);
@@ -1530,10 +1661,42 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
               const uint32_t w = w4[i];
-              a[m][i][0] = bmul2(w & 0x81C081C0u, sg);
-              a[m][i][1] = bmul2((w << 3) & 0x81C081C0u, sg8);
-              a[m][i][2] = bmul2(((w << 6) & 0x01C001C0u) | ((w << 2) & 0x80008000u), sg);
-              a[m][i][3] = bmul2(((w >> 3) & 0x01C001C0u) | ((w << 1) & 0x80008000u), sg8);
+              if constexpr (DQ == 0) {
+                a[m][i][0] = bmul2(w & 0x81C081C0u, sg);
+                a[m][i][1] = bmul2((w << 3) & 0x81C081C0u, sg8);
+                a[m][i][2] = bmul2(((w << 6) & 0x01C001C0u) | ((w << 2) & 0x80008000u), sg);
+                a[m][i][3] = bmul2(((w >> 3) & 0x01C001C0u) | ((w << 1) & 0x80008000u), sg8);
+              } else if constexpr (DQ == 1) {          // timing only: no dequant at all
+                a[m][i][0] = w; a[m][i][1] = w; a[m][i][2] = w; a[m][i][3] = w;
+              } else if constexpr (DQ == 2) {          // timing only: the 4 HMUL2 alone
+                a[m][i][0] = bmul2(w, sg); a[m][i][1] = bmul2(w, sg8);
+                a[m][i][2] = bmul2(sg, w); a[m][i][3] = bmul2(sg8, w);
+              } else if constexpr (DQ == 3) {          // timing only: v5 integer ops alone
+                a[m][i][0] = (w & 0x81C081C0u) ^ sg;
+                a[m][i][1] = ((w << 3) & 0x81C081C0u) ^ sg8;
+                a[m][i][2] = ((w << 6) & 0x01C001C0u) | ((w << 2) & 0x80008000u);
+                a[m][i][3] = ((w >> 3) & 0x01C001C0u) | ((w << 1) & 0x80008000u);
+              } else if constexpr (DQ == 4) {          // candidate: IMAD-merged split outputs (10 ops, lossless layout)
+                const uint32_t c2 = w & 0x40074007u, c3 = w & 0x2E002E00u;
+                uint32_t h3;
+                asm("mul.hi.u32 %0, %1, %2;\n" : "=r"(h3) : "r"(c3), "r"(1u << 29));
+                a[m][i][0] = bmul2(w & 0x81C081C0u, sg);
+                a[m][i][1] = bmul2((w << 3) & 0x81C081C0u, sg8);
+                a[m][i][2] = bmul2((c2 * 66u) & 0x81C081C0u, sg);
+                a[m][i][3] = bmul2((h3 | (c3 << 2)) & 0x81C081C0u, sg8);
+              } else if constexpr (DQ == 5) {          // timing only: ideal 1 LOP + 1 HMUL2 per output
+                a[m][i][0] = bmul2(w & 0x81C081C0u, sg);
+                a[m][i][1] = bmul2(w & 0x40384038u, sg8);
+                a[m][i][2] = bmul2(w & 0x07070707u, sg);
+                a[m][i][3] = bmul2(w & 0x38003800u, sg8);
+              } else {                                 // DQ 6: v5 with shifts as integer multiplies
+                uint32_t r3;
+                asm("mul.hi.u32 %0, %1, %2;\n" : "=r"(r3) : "r"(w), "r"(1u << 29));
+                a[m][i][0] = bmul2(w & 0x81C081C0u, sg);
+                a[m][i][1] = bmul2((w * 8u) & 0x81C081C0u, sg8);
+                a[m][i][2] = bmul2(((w * 64u) & 0x01C001C0u) | ((w * 4u) & 0x80008000u), sg);
+                a[m][i][3] = bmul2((r3 & 0x01C001C0u) | ((w * 2u) & 0x80008000u), sg8);
+              }
             }
           }
           ts(4);
@@ -1700,7 +1863,7 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
         const float al = p.alpha[e];
 #pragma unroll
         for (int m = 0; m < MW; ++m) {
-          const int mt = tile * (ROWS / 16) + wq * MW + m;
+          const int mt = tile * (ROWS / 16) + wr * MW + m;
           if (MODE == 1) {
             const int i0 = mt * 8 + g;
             const int i = PK ? ((i0 & ~63) | pk_pos(i0 & 63)) : i0;
@@ -1751,8 +1914,8 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
       ts(7);
       u += s1 - s0;
     }
-    if (DBG == 4 && lane == 0) {
-      unsigned long long* dbg = reinterpret_cast<unsigned long long*>(p.wsp + 6 * 1024 * 1024);
+    if (DBG == 4 && lane == 0) {   // per consumer warp index: 8 buckets, blocks, warps
+      unsigned long long* dbg = reinterpret_cast<unsigned long long*>(p.wsp + 6 * 1024 * 1024) + wq * 10;
       for (int k = 0; k < 8; ++k) atomicAdd(dbg + k, tb[k]);
       atomicAdd(dbg + 8, (unsigned long long)nblk);
       atomicAdd(dbg + 9, 1ull);
@@ -1760,10 +1923,10 @@ __global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
   }
 }
 
-template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT>
+template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT, int RG, int DQ>
 void wg_launch(const P& p, cudaStream_t st) {
-  auto kern = wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING, CT>;
-  const size_t smem = (size_t)WCfg<NT, CW, AM, RING>::FIXED + (size_t)p.M * 8 * 4 + (size_t)32 * ((p.M + 31) / 32) * 4;
+  auto kern = wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING, CT, RG, DQ>;
+  const size_t smem = (size_t)WCfg<NT, CW, AM, RING, RG ? 4 : 1>::FIXED + (size_t)p.M * 8 * 4 + (size_t)32 * ((p.M + 31) / 32) * 4;
   TORCH_CHECK(smem <= 232448, "moe_wg: smem too large for M=", p.M);
   constexpr int TPE = (MODE == 1 ? 8192 : 4096) / (CW * 64 * MW);
   TORCH_CHECK((long long)(32 + (p.M * 8 + NT - 1) / NT) * TPE * CW <= p.ncnt, "moe_wg: counter buffer too small");
@@ -1778,18 +1941,29 @@ void wg_launch(const P& p, cudaStream_t st) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT>
+template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT, int RG, int DQ>
 std::vector<int64_t> wg_attrs_t() {
   cudaFuncAttributes a;
-  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING, CT>));
+  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING, CT, RG, DQ>));
   return {(int64_t)a.numRegs, (int64_t)a.localSizeBytes};
 }
 }  // namespace wg
 
 // id, NT, CW, PK, DBG, AM (0 RS wgmma, 1 SS wgmma, 2 mma.sync), MW (m16 tiles/warp, mma.sync), SPLIT (accumulators), RING,
-// CT (1: weights packed in contiguous CW*64*MW-row tiles, one bulk copy per stage)
-#define WG_CFGS(X)                      \
-  X(111, 16, 4, 1, 0, 2, 2, 1, 0, 1)
+// CT (1: weights packed in contiguous CW*64*MW-row tiles, one bulk copy per stage),
+// RG (W stage release groups: 0 shared by all 16 warps, 1 per warpgroup, 2 per SMSP). DBG: 4 = clock64 buckets,
+// 5 = consumers ungated (HBM streams), 6 = ungated + no HBM (pure consumer compute); DBG variants are timing-only.
+#define WG_CFGS(X)                               \
+  X(111, 16, 4, 1, 0, 2, 2, 1, 0, 1, 0, 0)       \
+  X(117, 16, 4, 1, 6, 2, 2, 1, 0, 1, 0, 0)       \
+  X(141, 16, 4, 1, 6, 2, 2, 1, 0, 1, 0, 1)       \
+  X(142, 16, 4, 1, 6, 2, 2, 1, 0, 1, 0, 2)       \
+  X(143, 16, 4, 1, 6, 2, 2, 1, 0, 1, 0, 3)       \
+  X(144, 16, 4, 1, 6, 2, 2, 1, 0, 1, 0, 4)       \
+  X(145, 16, 4, 1, 6, 2, 2, 1, 0, 1, 0, 5)       \
+  X(146, 16, 4, 1, 6, 2, 2, 1, 0, 1, 0, 6)       \
+  X(151, 16, 4, 1, 0, 2, 2, 1, 0, 1, 0, 1)       \
+  X(154, 16, 4, 1, 0, 2, 2, 1, 0, 1, 0, 4)
 
 void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
             torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start, torch::Tensor wsp,
@@ -1849,15 +2023,17 @@ void moe_xperm(torch::Tensor x, torch::Tensor y);
 std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg);
 """
 
-WG_CFGS = {111: (16, 1, 4, 2, 0)}   # id -> (NT, PK, CW, AM, RING)
-WG_CT = {111: 512}   # cfg -> contiguous tile rows (packing variant)   # cfg id -> (NT, PK); match C++ WG_CFGS
-WG_DBG = {}   # timing-only variants (wrong output by design), never validated or routed
+WG_CFGS = {111: (16, 1, 4, 2, 0)}   # D1: RG 121/122 (1, 1 / RG 1, 2) were 25-30% slower; not compiled   # id -> (NT, PK, CW, AM, RING)
+WG_DBG = {c: (16, 1, 4, 2, 0) for c in (117, 141, 142, 143, 144, 145, 146, 151, 154)}   # E1 timing-only (DQ variants; 1xx DBG6 no-HBM, 15x full)
+WG_INSTR = ()   # DBG 4 clock64 buckets
+WG_RG = {121: 1, 122: 2, 124: 1, 125: 2}   # W release groups (4 barrier sets) -- match C++ WG_CFGS
+WG_CT = {c: 512 for c in list(WG_CFGS) + list(WG_DBG)}   # cfg -> contiguous tile rows (packing variant)
 
 
-def _wg_max_m(nt, cw, am, ring=0):
+def _wg_max_m(nt, cw, am, ring=0, g=1):
     xr, swn = (49152, 5) if am == 1 else {0: (98304, 6), 1: (24576, 10), 2: (32768, 9)}[ring]
     xst = nt * 128 * (1 if am == 2 else 2)
-    fixed = swn * 18432 + xr + (cw * 2 * 8192 if am == 1 else 0) + (2 * swn + 2 * (xr // xst)) * 8 + 136 * 4
+    fixed = swn * 18432 + xr + (cw * 2 * 8192 if am == 1 else 0) + (2 * g * swn + 2 * (xr // xst)) * 8 + 136 * 4
     return max(m for m in range(1, 2049) if fixed + m * 32 + 128 * ((m + 31) // 32) <= 232448)
 
 
@@ -1925,5 +2101,5 @@ def _wg_fn(data, state, cfg, stop=3):
 
 
 for _c, (_nt, _pk, _cw, _am, _ring) in list(WG_CFGS.items()) + list(WG_DBG.items()):
-    CFG_MAX_M[_c] = _wg_max_m(_nt, _cw, _am, _ring)
+    CFG_MAX_M[_c] = _wg_max_m(_nt, _cw, _am, _ring, 4 if _c in WG_RG else 1)
 VAL_CFGS = [10] + list(WG_CFGS)
