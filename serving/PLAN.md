@@ -1,6 +1,6 @@
 # Serving-track port plan (draft 2026-10-31, read-only analysis, no judge runs)
 
-Status: **plan only.** No code is written, no serve check has been spent, and nothing here is committed.
+Status: **plan only.** No code is written and no serve check has been spent.
 Line numbers refer to `ref/sglang` at a55ab7d5 under `python/sglang/srt/` unless a path says otherwise.
 "Measured" = a judge job ID. "Estimated" = my arithmetic, not yet validated.
 
@@ -192,8 +192,28 @@ diff size/line-length checks, and reading.
   v1 1.55–1.61x, v16 1.25–1.37x, v32 1.19–1.36x. A serving step also has 2 all-reduces/layer, the LM head, the drafter
   and the scheduler, none of which speeds up, so the real gain is lower.
 - **Spend rule:** each serve check tests one row and its written prediction in NOTES.md. Submit only after a check beats
-  stock at every rung that we can see. The first day: H1 check; if it passes, the H1 submit; and keep one check spare to
-  re-run after a fix.
+  stock at every rung that we can see. Keep one check spare per day to re-run after a fix. The first two runs are S0
+  (stock + logging) and H1 (7b); their dates are in 6c.
+
+### 6c. Run budget and the dates of the first two runs (2026-11-01)
+**Budget (GET /serving, read 2026-11-01):** scored runs and checks are **separate quotas**: `per_day = 1` (scored) and
+`check.per_day = 3`. A check does not use up the scored run. `okc help serve check|submit` gives no more detail.
+- **A check is not a short scored run:** one rung only (**c=16**, 1 rep, 2 conversations per slot), outputs re-scored
+  on 8 conversations, 35-minute deadline. So a check can't show c=1, c=4 or c=32. Only a scored run covers every rung.
+- **Days reset at 00:00 UTC = 4 pm PT** (PST from Nov 1). Serving opens **Nov 5 at noon PT = 20:00 UTC**, so Nov 5 PT
+  holds two budget days: noon–4 pm PT (UTC Nov 5) and 4 pm PT onward (UTC Nov 6).
+- Queue: the top 50 on the overall kernel board go first; our per-problem ranks are ~760–830, so expect to queue behind
+  them, especially on opening day.
+
+| run | when (PT) | budget day (UTC) | what | needs |
+|---|---|---|---|---|
+| S0 check | Nov 5, noon–4 pm | Nov 5 | stock + logging patch at c=16: does the patch run, do the logs come back, startup memory lines, c=16 split and cache hits | logging-only patch ready by Nov 5 noon |
+| S0 submit | same window, after the S0 check | Nov 5 | same patch, every rung: per-rung stock TTFT, split and cache hits | the user's OK to spend a scored run on a ~1.0x stock run (the slot has no other use that day) |
+| H1 check | from Nov 5 4 pm (earliest), else Nov 6 | Nov 6 | MoE v9 ours only at c=16: agreement, speed, TTFT vs 2 x S0 at c=16 | H1 patch + startup gate + self-tests |
+| H1 submit | after a passing H1 check, same budget day | Nov 6 | every rung: TTFT vs the 2x gate, which feeds 7b | the H1 check passed |
+
+If the S0 check shows that server logs are **not** returned to us, stop: S0's measurements then come only from the
+report's numbers, and the 7b inputs (memory, split, cache hits) need another source.
 
 ### 6b. H1/H2 estimates from K1/K2, weighted by the concurrency mix (2026-10-31)
 **Method:**
@@ -400,37 +420,44 @@ rules version 2026-10-22.1), and the public `GET /api/v1/serving` endpoint (no t
 **Serving workload (from `GET /serving`).** Concurrency 1, 4, 16, 32. Each rung runs 3 reps, except concurrency 32
 (1 rep), with 2 conversations per slot (1 at concurrency 32).
 
-## 7b. Expert-memory rule (user, 2026-10-31): decide after the first serve check
+## 7b. Expert-memory rule (user, revised 2026-11-01): decide after two runs, stock first, then H1
 Two full copies are **out** (7a: c=32 does not fit). The choice between **ours only** and **partial duplication** is made
-**after** the first MoE serve check (H1), not before.
+**after two runs, in this order:**
 
-**H1 runs as "ours only"** (one expert copy in our layout; prefill/extend MoE also through v9, measured at 0.51–0.64x of
-Marlin on the MoE part). This is a coordinator proposal: it keeps stock's KV capacity and measures the worst-case prefill
-cost directly.
-
-**H1 must also log** (added to its plan):
-1. **Prefill vs verify time split:** the share of GPU time in prefill/extend steps vs verify/decode steps, per
-   concurrency rung.
-2. **TTFT vs the 2x gate:** TTFT p50/p90 per rung, ours vs stock's median from `GET /serving/leaderboard`.
-3. **Prefix-cache hit rate** per rung (SGLang's radix-cache hit stats from the server log).
-4. **The three memory unknowns from the startup log:**
+**Run 1: stock (S0).** Stock SGLang plus logging only (no kernel changes). It measures:
+1. **Baseline:** stock's TTFT p50/p90 and throughput per rung, on the same harness as H1.
+2. **Prefill vs verify time split:** the share of GPU time in prefill/extend steps vs verify/decode steps, per rung.
+3. **Prefix-cache hit rate** per rung (`--enable-cache-report` is in the judge's launch args; plus the radix-cache stats).
+4. **The three memory unknowns, from the startup log:**
    - CUDA-graph memory;
-   - DFlash drafter weights and KV;
-   - the sliding-window KV ratio in effect (`swa_full_tokens_ratio`), plus the KV pool size actually allocated.
+   - DFlash drafter weights and KV (bytes per token in the cell);
+   - the sliding-window KV ratio in effect (`swa_full_tokens_ratio`), plus the KV pool size actually allocated
+     (`max_total_num_tokens`, `full_layer_tokens`, `swa_layer_tokens`).
 
-**Decision rule** (applied to H1's log):
-- **Prefill share small AND TTFT well under the 2x gate at every rung → ours only.**
+**Run 2: H1 with ours only** (one expert copy in our layout; prefill/extend MoE also through v9, measured at 0.51–0.64x of
+Marlin on the MoE part). It measures **our TTFT per rung against the 2x gate** (2 x S0's TTFT), plus the same logging as S0.
+
+**Decision rule:**
+- **H1's TTFT comfortably under the 2x gate at every rung → ours only.**
 - **Otherwise → partial duplication:** keep Marlin copies for N MoE layers (prefill uses Marlin on those layers), sized
-  so c=32 still fits with a margin:
+  from **S0's** measured numbers so c=32 still fits with a margin:
 
-      N_max = floor( (KV_pool_measured − 1.2 × tokens_c32 × cell_bytes_measured) / bytes_per_duplicated_layer )
+      N_max = floor( (KV_pool_S0 − 1.2 × tokens_c32 × cell_bytes_S0) / bytes_per_duplicated_layer )
 
   where `tokens_c32` is the active full-attention tokens at c=32 (7a: ~2.57 M) and `bytes_per_duplicated_layer` is
-  864 MiB (7a, exact). The 1.2 is a 20% margin, a coordinator choice. With 7a's *estimates* (pool 67.2 GiB, cell
-  14,797 B) this gives N_max ≈ floor((67.2 − 1.2 × 35.4) / 0.844) ≈ **29 of 60 layers**. Recompute from measured
-  numbers before building.
+  864 MiB (7a, exact). The 1.2 is a 20% margin, a coordinator choice. Ours only keeps stock's pool (7a option c), so
+  S0's pool is the right input.
 - **Which layers to duplicate:** the ones where Marlin's prefill advantage is largest. Measure per-layer prefill MoE time
   from H1's profile if available. Otherwise duplicate uniformly; all MoE layers have the same shape.
+
+**The judge's launch args change 7a's estimate (GET /serving `launch.args`, read 2026-11-01).** The judge passes
+`--mem-fraction-static 0.85`, `--cuda-graph-max-bs-decode 32`, `--max-running-requests 32`, `--chunked-prefill-size 16384`
+and `--enable-hierarchical-cache`. 7a assumed Muse's default headroom of 2.5 GiB, but with the fraction given explicitly
+the post-capture KV sizing keeps `total x (1 − 0.85)` ≈ 21.1 GiB free (`kv_pool_runtime.py:58-76`), about 18.6 GiB more.
+Decode graphs only go to bs 32 (7a assumed 512), which gives back maybe ~2 GiB. **Revised estimate:** pool ≈ 49–51 GiB
+(≈ 3.6 M tokens; c=32's 2.57 M still fits, at ~70%), and **N_max ≈ 7–9 layers, not 29**. Hierarchical cache spills
+evicted prefixes to host memory, so eviction costs a reload rather than a full re-prefill. These are estimates; S0's
+startup log replaces them.
 
 ## 7c. Sliding-window KV ratio (`swa_full_tokens_ratio`): allowed? Not established (2026-10-31)
 Checked: the Official Rules PDF (all sections; §1–16 are legal terms, nothing on patch content or server config), and
@@ -452,6 +479,9 @@ unreadable here). Relevant quotes from `GET /serving` `rules.summary`:
   changed default. And a memory knob tuned to the benchmark's concurrency may read as tuning to the benchmark rather
   than an upstreamable speedup (our own integrity bar).
 
+**Update 2026-11-01:** the judge's launch args (GET /serving `launch.args`) do not set `swa_full_tokens_ratio`, so a
+changed default would take effect. That answers the second half of the organizer question; whether it is allowed is still open.
+
 **Status: NOT allowed for planning** until the organizers confirm. Nothing in this plan depends on it. Organizer
 question (for the user to post): *"For the serving track: may a patch change SGLang memory-pool defaults such as
 `swa_full_tokens_ratio` (the sliding-window KV pool size, not the 2,048-token window itself), and does the judge launch
@@ -468,7 +498,7 @@ the server with its own fixed arguments that would override such defaults?"*
   **Plan for Nov 18.**
 
 **Still open:**
-1. Expert memory strategy: **two full copies are out; ours only vs partial duplication is decided after H1 by the rule in 7b.**
+1. Expert memory strategy: **two full copies are out; ours only vs partial duplication is decided after S0 (stock) and H1 by the rule in 7b.**
 2. Scoring formula weights (throughput vs latency vs TTFT): not in the public API or the rules PDF; confirm on Nov 5.
 3. **Ideas beyond this brief (not planned, not built):**
    - Route **small extends** (T ≤ ~256, e.g. short follow-up turns on a cached prefix) to moe v9, where it beats Marlin
