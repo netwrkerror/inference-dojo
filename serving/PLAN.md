@@ -497,9 +497,21 @@ the server with its own fixed arguments that would override such defaults?"*
 - End date: **unresolved conflict** (Nov 18 11:59 pm PT per the Official Rules PDF vs Nov 20 00:00 PT per the API).
   **Plan for Nov 18.**
 
+**Decided by the user (2026-11-01):**
+- **Determinism fix (fixed-order sum of squares in v9 GEMM2): not now.** The agreement metric is relative to stock's own
+  run-to-run spread (below), and stock itself is not bit-deterministic.
+- **H1 order:** KH1 (kernel-track check of the H1 startup/core module) must pass **before any SGLang wiring**. Target:
+  KH1 done by Nov 3, Nov 4 as buffer (kernel track closes Nov 4, 11:59 pm PT).
+- **Small-extend routing and the next main line (partial duplication + small-extend routing vs a large-batch prefill
+  kernel on our layout): decided after S0.** The large-batch prefill kernel is the **higher-risk option**, given the
+  kernel-track history: our hand-written large-M attempts lost to the library kernels (bf16 at m=128/256: wgmma split-K,
+  CUTLASS 4.5 TMA GEMM 15-60% slower; moe v9 is 0.51-0.64x of Marlin on prefill MoE), and it would be a new kernel
+  built and validated inside the serving window, where checks are 3/day.
+
 **Still open:**
 1. Expert memory strategy: **two full copies are out; ours only vs partial duplication is decided after S0 (stock) and H1 by the rule in 7b.**
-2. Scoring formula weights (throughput vs latency vs TTFT): not in the public API or the rules PDF; confirm on Nov 5.
+2. Scoring formula: **partly answered (2026-11-01), see "Agreement and score" below.** Exact weights and the agreement
+   threshold are still unpublished; confirm on Nov 5.
 3. **Ideas beyond this brief (not planned, not built):**
    - Route **small extends** (T ≤ ~256, e.g. short follow-up turns on a cached prefix) to moe v9, where it beats Marlin
      (wins at T ≤ ~256, NOTES row 2). Could cut TTFT on multi-turn loads.
@@ -509,3 +521,19 @@ the server with its own fixed arguments that would override such defaults?"*
    - (PDL moved into the plan as H5 / section 6a at the user's request: measure first.)
    - Changing the CUDA-graph capture bs list to avoid padding at c=4/16/32 (a server_args default, which might count as a
      config change; rules need checking).
+
+## Agreement and score (official site text, read 2026-11-01)
+Source: the serving section of https://openkernelchallenge.dev (rendered from the site bundle; the `/rules` page is JS).
+Quotes are exact.
+- **Agreement:** "Your server's replies are compared with SGLang's token by token; they must agree about as closely as
+  two runs of SGLang agree with each other."
+- **Stock is not bit-deterministic:** "Two runs of stock SGLang differ slightly, because batching changes floating-point
+  rounding. Yours has to agree with it nearly as well as it agrees with itself."
+- **Not published:** the exact agreement metric and the threshold. The site's figure shows a token row, a "divergence from
+  SGLang" measure and a stock spread band, which suggests a divergence measure judged against stock's own spread, not
+  exact matching. The check re-scores 8 conversations (`check.rescore_conversations = 8`, GET /serving).
+- **Score:** "We measure throughput (tokens/s per GPU) and interactivity (tokens/s per user) at each load. Your score is
+  how far your curve sits above SGLang's, averaged across all loads." Figure label: "your curve over SGLang's, compared
+  at SGLang's interactivity". TTFT is not named in the score; the 2x TTFT gate per load (CLAUDE.md) still applies.
+- **Startup:** "Compilation time counts toward the run's time limit" (site text on the runtime). A check has a 35-minute
+  deadline (`check.deadline_min`), so H1's build + pack + self-test (~50-60 s est.) counts against it.
