@@ -203,8 +203,9 @@ diff size/line-length checks, and reading.
 - **Days reset at 00:00 UTC = 4 pm PT** (PST from Nov 1). Serving opens **Nov 10 at 9 am PT = 17:00 UTC** (moved from
   Nov 5 noon PT; GET /serving, read 2026-11-04), so Nov 10 PT holds two budget days: 9 am–4 pm PT (UTC Nov 10) and 4 pm PT
   onward (UTC Nov 11). No GPU access between the kernel close (Nov 4, 11:59 pm PT) and Nov 10.
-- **Window:** Nov 10 to Nov 18 (rules PDF; the API still says Nov 20 00:00 PT): about 9 budget days, so ~9 scored runs
-  and ~27 checks.
+- **Window:** opens Nov 10, 9 am PT; **closes Nov 19, 11:59 pm PT** (organizers' announcement, 2026-11-04). **Target: Nov 18**
+  (user, 2026-11-04), with Nov 19 as buffer. About 9 budget days to the target, so ~9 scored runs and ~27 checks.
+- **A scored run uses a whole 8xH200 node for up to 90 minutes** (site rules), so it can wait for a free node.
 - Queue: the top 50 on the overall kernel board go first; our per-problem ranks are ~760–830, so expect to queue behind
   them, especially on opening day.
 
@@ -217,6 +218,17 @@ diff size/line-length checks, and reading.
 
 If the S0 check shows that server logs are **not** returned to us, stop: S0's measurements then come only from the
 report's numbers, and the 7b inputs (memory, split, cache hits) need another source.
+
+**After the H1 check, before relying on H1 for a placing scored run: upstream-review cleanup** (rules change 2026-11-04,
+see "Serving rules update" below). Only if H1 shows a real speedup. No behaviour change, so the H1 check result carries over:
+- **Names:** rename `muse_spark_h1_moe.py` / `muse_spark_h1_kernels.py` and the `SGLANG_H1_*` env vars to descriptive
+  names (no internal "H1" label), and register the env vars in `python/sglang/srt/environ.py` (SGLang's env-var conventions).
+- **Kernel source:** consider moving the 1,373 lines of CUDA out of the Python string, e.g. into SGLang's JIT kernel
+  directory (`python/sglang/kernels/jit/`), if it builds the same way at startup.
+- **Shape tuning:** review that the fixed cfg-111 config and the route-by-M table read as general (by token count),
+  not tuned to the benchmark's load levels.
+- **Guards:** keep the Hopper + NVFP4-checkpoint eligibility check and stock fallback explicit and easy to find.
+- **Size:** keep the patch reviewable; drop anything only the kernel-track checks needed.
 
 ### 6b. H1/H2 estimates from K1/K2, weighted by the concurrency mix (2026-10-31)
 **Method:**
@@ -417,9 +429,9 @@ rules version 2026-10-22.1), and the public `GET /api/v1/serving` endpoint (no t
 - `GET /serving`, quoted (2026-10-31): "Kernel submissions close Nov 4 at 11:59 pm PT. The serving track opens Nov 5 at noon PT."
   **Changed 2026-11-04:** "The serving track opens Nov 10 at 9 am PT." (`opens` = 2026-11-10T09:00:00-08:00; close unchanged).
   The serving close is given as `2026-11-20T00:00:00-08:00`. Serving scored runs: `per_day = 1`.
-- **Discrepancy:** the API's serving close (Nov 20 00:00 PT) is later than the rules' contest end (Nov 18 11:59 pm PT).
-  The Official Rules say they prevail over other materials, and that "Sponsor's clock is the official clock". **Plan
-  for Nov 18, 11:59 pm PT as the last day.** This conflict is **unresolved** (as of 2026-10-31).
+- **Discrepancy (2026-10-31):** the API's serving close (Nov 20 00:00 PT) is later than the rules' contest end (Nov 18 11:59 pm PT).
+  **Resolved 2026-11-04** by the organizers' announcement: "The serving track now opens Nov 10 at 9 am PT. It still closes
+  Nov 19 at 11:59 pm PT." **Target Nov 18** (user), Nov 19 as buffer.
 
 **Serving workload (from `GET /serving`).** Concurrency 1, 4, 16, 32. Each rung runs 3 reps, except concurrency 32
 (1 rep), with 2 conversations per slot (1 at concurrency 32).
@@ -498,8 +510,8 @@ the server with its own fixed arguments that would override such defaults?"*
 - Shape/route logging: **folded into the first MoE serve check (H1).**
 - Split-KV: **dropped from the sequence**; one line kept under "If time remains" in section 6.
 - K1 and K2 (kernel-track checks before Nov 4: padded serving shapes, weight-packing time x60 layers): **approved.**
-- End date: **unresolved conflict** (Nov 18 11:59 pm PT per the Official Rules PDF vs Nov 20 00:00 PT per the API).
-  **Plan for Nov 18.**
+- End date: the track closes **Nov 19, 11:59 pm PT** (announcement, 2026-11-04). **Aim for Nov 18** (user, 2026-11-04),
+  with Nov 19 as buffer.
 
 **Decided by the user (2026-11-01):**
 - **Determinism fix (fixed-order sum of squares in v9 GEMM2): not now.** The agreement metric is relative to stock's own
@@ -541,3 +553,26 @@ Quotes are exact.
   at SGLang's interactivity". TTFT is not named in the score; the 2x TTFT gate per load (CLAUDE.md) still applies.
 - **Startup:** "Compilation time counts toward the run's time limit" (site text on the runtime). A check has a 35-minute
   deadline (`check.deadline_min`), so H1's build + pack + self-test (~50-60 s est.) counts against it.
+
+## Serving rules update (official site, read 2026-11-04)
+Source: the organizers' announcement and the serving section of https://openkernelchallenge.dev/rules (read from the
+site bundle). Quotes are exact.
+- **Announcement:** "The serving track now opens Nov 10 at 9 am PT. It still closes Nov 19 at 11:59 pm PT." ...
+  "For the serving track in particular, we want to encourage code that SGLang maintainers could actually accept. We'll
+  consult them on the top patches, and their judgment of whether a patch could be merged will be a factor in our choice
+  of final winners." ... "the serving leaderboard will stay private until the track is over. You'll still see your own
+  scores."
+- **Rules, serving:** "Write your patch the way you'd write an SGLang pull request that maintainers could review and
+  accept. A patch that special-cases the challenge's workload or its load levels, breaks other models or GPUs, or is too
+  sprawling to review can be disqualified or asked to be cleaned up before it places."
+- "Each submission uses a whole 8xH200 node for up to 90 minutes". "You get 1 submission and 3 check runs (`okc serve
+  check`) a day, resetting at 00:00 UTC."
+- Restrictions now include: "It can be at most 400 KB, with no added line over 400 characters" and "Submit readable source:
+  no prebuilt or hand-edited binaries, and no compressed, encoded or obfuscated code, or code run from such data."
+- **Terms:** "By submitting, you license what you submit under the Apache License 2.0 (SGLang's license, so the best work
+  can go upstream)". Accepted at `okc login`; nothing else to file before the track.
+- **Where to ask:** "There is now an unofficial #muse-open-kernel-channel in the SGLang Slack. Participants can use this to
+  connect with others and ask questions to maintainers". The three organizer questions (FP8 P, memory-pool defaults,
+  server logs) can go there.
+- **Effect on this plan:** every serving hypothesis is now also judged on reviewability. Prefer general mechanisms with
+  clear guards and stock fallback, readable names, and small patches. See the H1 cleanup step in 6c.
