@@ -1,0 +1,2125 @@
+diff --git a/python/sglang/srt/layers/muse_spark_fp4_moe.py b/python/sglang/srt/layers/muse_spark_fp4_moe.py
+index 97b1474bc2..ff212840ac 100644
+--- a/python/sglang/srt/layers/muse_spark_fp4_moe.py
++++ b/python/sglang/srt/layers/muse_spark_fp4_moe.py
+@@ -28,6 +28,7 @@ from sglang.kernels.ops.muse_spark_v12.fused_post_expert_norm_weighted_sum_trtll
+ from sglang.kernels.ops.muse_spark_v12.norm_fp4_quant import fused_norm_fp4_quant
+ from sglang.srt.distributed import get_moe_tp_group
+ from sglang.srt.layers import muse_spark_expert_tp as expert_tp
++from sglang.srt.layers import muse_spark_h1_moe as h1_moe
+ from sglang.srt.layers.moe import MoeRunnerBackend, get_moe_runner_backend
+ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+@@ -694,6 +695,15 @@ class MuseSpark1xFp4Experts(nn.Module):
+         *,
+         ar_workspace: FinalizePushWorkspace | None = None,
+     ) -> torch.Tensor:
++        if h1_moe.owns(self):
++            return h1_moe.experts_forward(
++                self,
++                hidden_states,
++                topk_scores,
++                topk_ids,
++                post_expert_norm,
++                pre_expert_norm=pre_expert_norm,
++            )
+         if self.use_marlin:
+             return self._forward_marlin(
+                 hidden_states,
+diff --git a/python/sglang/srt/layers/muse_spark_h1_kernels.py b/python/sglang/srt/layers/muse_spark_h1_kernels.py
+new file mode 100644
+index 0000000000..95aff83f35
+--- /dev/null
++++ b/python/sglang/srt/layers/muse_spark_h1_kernels.py
+@@ -0,0 +1,1373 @@
++"""CUDA source and lossless NVFP4 repack helpers for the Muse Spark H1 routed-expert kernel.
++
++Copied verbatim from the kernel-track moe v9 submission (inference-dojo kernels/muse_moe_w4a16/submission_v9.py,
++commit 56bd2e8): CPP_DECL, CUDA_SRC, the wgmma declaration generators, WG_HEAD, WG_BODY, WG_DECL, the cfg-111 tables
++and the K-permuted contiguous-tile repack (_pack_codes, _pack_scales, _gateup_rows, _pack_pk). Only cfg 111 ("wg",
++mma.sync consumers, stream-K, 512-row contiguous tiles) is used by sglang.srt.layers.muse_spark_h1_moe. The legacy
++moe_gemm kernels stay in CUDA_SRC unchanged so the compiled source is byte-identical to the validated one.
++
++The repack is a bit permutation of the checkpoint's E2M1 codes and E4M3 block scales (no requantization).
++"""
++
++import torch
++
++CPP_DECL = r"""
++void moe_gemm(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W,
++              torch::Tensor S, torch::Tensor alpha, torch::Tensor out, torch::Tensor ss,
++              torch::Tensor nw, int64_t local_start, int64_t layout);
++void moe_finalize(torch::Tensor y, torch::Tensor ss, torch::Tensor ids, torch::Tensor tw,
++                  torch::Tensor nw, torch::Tensor out, int64_t local_start);
++std::vector<int64_t> moe_attrs(int64_t mode, int64_t cfg);
++void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
++            torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start, torch::Tensor wsp,
++            torch::Tensor cnt);
++void moe_xperm(torch::Tensor x, torch::Tensor y);
++std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg);
++"""
++
++CUDA_SRC = r"""
++#include <ATen/cuda/CUDAContext.h>
++#include <c10/cuda/CUDAException.h>
++#include <cuda_runtime.h>
++#include <cuda_bf16.h>
++#include <stdint.h>
++#include <algorithm>
++#include <vector>
++
++#define DEVI __device__ __forceinline__
++
++namespace moe {
++constexpr int KDIM = 4096;
++constexpr int BK = 256;
++constexpr int NK = KDIM / BK;
++constexpr int XROW = BK * 2 + 16;   // bytes per token row in a stage (+16 pad: no bank conflicts)
++constexpr int NMISC = 172;          // ints: cnt[32] start[33] fill[32] active[32] istart[33] misc[10]
++
++struct Params {
++  const uint8_t* B;            // MODE1: hidden [M, 4096] bf16; MODE2: inter [M*8, 4096] bf16
++  const int* ids;              // [M*8]
++  const uint4* W;              // packed weights [32][MT][64][32] uint4
++  const uint8_t* S;            // packed scales  [32][MT][64][64] bytes
++  const float* alpha;          // [32] global scale * 256
++  __nv_bfloat16* out;          // MODE1: inter [M*8,4096]; MODE2: y [M*8,4096]
++  float* ss;                   // [M*8] sum of squares of y*(1+w)
++  const __nv_bfloat16* nw;     // [4096] bf16(1 + post_norm_w)
++  int M;
++  int local_start;
++  int layout;                  // 0: tile-major [e][mt][k64][..]; 1: stage-major [e][k256][mt][..]
++};
++
++// WT warps own disjoint row tiles (MTW m16 tiles each); KS warps split each stage's 4 K-chunks
++// (reduced through smem at the epilogue); ACC independent accumulators shorten the MMA chain.
++template <int MODE, int WT, int MTW, int NT, int STAGES, int KS, int ACC>
++struct Cfg {
++  static constexpr int MT = MODE == 1 ? 512 : 256;   // m16 tiles per expert
++  static constexpr int TILE_MT = WT * MTW;
++  static constexpr int TPE = MT / TILE_MT;            // work items per expert
++  static constexpr int NTHREADS = WT * KS * 32;
++  static constexpr int W_STAGE = TILE_MT * 2048;
++  static constexpr int S_STAGE = TILE_MT * 256;
++  static constexpr int X_STAGE = NT * XROW;
++  static constexpr int STAGE = W_STAGE + S_STAGE + X_STAGE;
++  static constexpr int RED = (KS - 1) * WT * MTW * (NT / 8) * 4 * 32 * 4;
++  static constexpr int SMEM_FIXED = STAGES * STAGE + RED + NMISC * 4;
++};
++
++DEVI uint32_t smem_u32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
++DEVI void cp_async16(uint32_t dst, const void* src, int nbytes) {
++  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(nbytes) : "memory");
++}
++DEVI void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
++template <int N> DEVI void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
++
++DEVI uint32_t bmul2(uint32_t a, uint32_t b) {
++  uint32_t d;
++  asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(d) : "r"(a), "r"(b), "r"(0x80008000u));
++  return d;
++}
++DEVI void mma_bf16(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
++  asm volatile(
++      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++DEVI float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
++
++struct Cur { int w, k, e, c, ch, tile; };
++
++template <int MODE, int WT, int MTW, int NT, int STAGES, int KS, int ACC>
++__global__ void __launch_bounds__(WT * KS * 32) moe_gemm_kernel(const Params p) {
++  using C = Cfg<MODE, WT, MTW, NT, STAGES, KS, ACC>;
++  constexpr int NTH = C::NTHREADS;
++  constexpr int NB = NT / 8;
++  static_assert(4 % KS == 0, "KS must divide 4");
++  extern __shared__ __align__(16) uint8_t smem[];
++  float* s_red = reinterpret_cast<float*>(smem + STAGES * C::STAGE);
++  int* s_cnt = reinterpret_cast<int*>(smem + STAGES * C::STAGE + C::RED);
++  int* s_start = s_cnt + 32;
++  int* s_fill = s_start + 33;
++  int* s_active = s_fill + 32;
++  int* s_istart = s_active + 32;
++  int* s_misc = s_istart + 33;
++  int* s_list = s_misc + 10;
++
++  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++  const int g = lane >> 2, t = lane & 3;
++  const int wt = warp % WT, ks = warp / WT;
++  const int npairs = p.M * 8;
++  const int nw = (p.M + 31) >> 5;                                  // bitmap words per expert
++  unsigned* s_bits = reinterpret_cast<unsigned*>(s_list + npairs);  // [32][nw] tokens per expert
++
++  // ---- per-CTA sort of this GPU's (token, slot) pairs by local expert, in token order ----
++  // The order must be identical in every CTA: token chunks of one expert are separate work
++  // items, so every CTA has to partition an expert's pairs into the same chunks.
++  if (tid < 32) { s_cnt[tid] = 0; s_fill[tid] = 0; }
++  for (int i = tid; i < 32 * nw; i += NTH) s_bits[i] = 0u;
++  __syncthreads();
++  for (int i = tid; i < npairs; i += NTH) {
++    const int e = p.ids[i] - p.local_start;
++    if ((unsigned)e < 32u) {
++      const int tk = i >> 3;
++      atomicAdd(&s_cnt[e], 1);
++      atomicOr(&s_bits[e * nw + (tk >> 5)], 1u << (tk & 31));
++    }
++  }
++  __syncthreads();
++  if (warp == 0) {
++    const int c = s_cnt[lane];
++    int incl = c;
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++      const int v = __shfl_up_sync(0xffffffffu, incl, o);
++      if (lane >= o) incl += v;
++    }
++    s_start[lane] = incl - c;
++    if (lane == 31) s_start[32] = incl;
++    const unsigned m = __ballot_sync(0xffffffffu, c > 0);
++    const int nch = (c + NT - 1) / NT;   // token chunks of this expert (0 if idle)
++    int inc2 = nch;
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++      const int v = __shfl_up_sync(0xffffffffu, inc2, o);
++      if (lane >= o) inc2 += v;
++    }
++    if (c > 0) {
++      const int j = __popc(m & ((1u << lane) - 1u));
++      s_active[j] = lane;
++      s_istart[j] = (inc2 - nch) * C::TPE;   // first work item of this expert
++    }
++    if (lane == 0) s_misc[0] = __popc(m);
++    if (lane == 31) s_misc[1] = inc2 * C::TPE;   // total work items
++  }
++  __syncthreads();
++  for (int i = tid; i < npairs; i += NTH) {
++    const int e = p.ids[i] - p.local_start;
++    if ((unsigned)e < 32u) {
++      const int tk = i >> 3;
++      const unsigned* row = s_bits + e * nw;
++      int rank = __popc(row[tk >> 5] & ((1u << (tk & 31)) - 1u));
++      for (int w2 = 0; w2 < (tk >> 5); ++w2) rank += __popc(row[w2]);
++      s_list[s_start[e] + rank] = i;
++    }
++  }
++  __syncthreads();
++  const int n_active = s_misc[0];
++  if (MODE == 1 && blockIdx.x == 0) {
++    for (int i = tid; i < s_start[32]; i += NTH) p.ss[s_list[i]] = 0.f;
++  }
++  const int total_items = s_misc[1];
++  if ((int)blockIdx.x >= total_items) return;
++
++  // work item w -> (active expert j, token chunk ch, weight tile); items of one expert are
++  // ordered chunk-major so concurrent CTAs share the chunk's activations in L2.
++  auto load_item = [&](Cur& cu) {
++    if (cu.w < total_items) {
++      int j = 0;
++      while (j + 1 < n_active && s_istart[j + 1] <= cu.w) ++j;
++      cu.e = s_active[j];
++      cu.c = s_cnt[cu.e];
++      const int r = cu.w - s_istart[j];
++      cu.ch = r / C::TPE;
++      cu.tile = r - cu.ch * C::TPE;
++    }
++  };
++  auto advance = [&](Cur& cu) {
++    if (++cu.k == NK) {
++      cu.k = 0;
++      cu.w += gridDim.x;
++      load_item(cu);
++    }
++  };
++  auto issue = [&](const Cur& cu, int slot) {
++    if (cu.w >= total_items) return;
++    uint8_t* st = smem + slot * C::STAGE;
++    uint8_t* sst = st + C::W_STAGE;
++    uint8_t* xst = sst + C::S_STAGE;
++    const int mt0 = cu.tile * C::TILE_MT;
++    if (p.layout == 0) {
++      const size_t tbase = (size_t)cu.e * C::MT + mt0;
++      for (int q = tid; q < C::TILE_MT * 128; q += NTH) {
++        const int mi = q >> 7, r = q & 127;
++        cp_async16(smem_u32(st + q * 16), p.W + ((tbase + mi) * 64 + cu.k * 4) * 32 + r, 16);
++      }
++      for (int q = tid; q < C::TILE_MT * 16; q += NTH) {
++        const int mi = q >> 4, r = q & 15;
++        cp_async16(smem_u32(sst + q * 16), p.S + ((tbase + mi) * 64 + cu.k * 4) * 64 + r * 16, 16);
++      }
++    } else {
++      // stage-major: this stage's TILE_MT tiles are one contiguous run (2 KB weights, 256 B scales each)
++      const size_t sbase = ((size_t)cu.e * NK + cu.k) * C::MT + mt0;
++      const uint4* wsrc = p.W + sbase * 128;
++      const uint8_t* ssrc = p.S + sbase * 256;
++      for (int q = tid; q < C::TILE_MT * 128; q += NTH) cp_async16(smem_u32(st + q * 16), wsrc + q, 16);
++      for (int q = tid; q < C::TILE_MT * 16; q += NTH) cp_async16(smem_u32(sst + q * 16), ssrc + q * 16, 16);
++    }
++    const int base = cu.ch * NT;
++    const int valid = min(NT, cu.c - base);
++    const int rows = (valid + 7) & ~7;
++    const int* lst = s_list + s_start[cu.e] + base;
++    for (int q = tid; q < rows * 32; q += NTH) {
++      const int r = q >> 5, ci = q & 31;
++      const uint8_t* src = p.B;
++      int nb = 0;
++      if (r < valid) {
++        const int pr = lst[r];
++        const int row = (MODE == 1) ? (pr >> 3) : pr;
++        src = p.B + (size_t)row * (KDIM * 2) + cu.k * (BK * 2) + ci * 16;
++        nb = 16;
++      }
++      cp_async16(smem_u32(xst + r * XROW + ci * 16), src, nb);
++    }
++  };
++
++  Cur ic;
++  ic.w = blockIdx.x; ic.k = 0; ic.e = 0; ic.c = 1; ic.ch = 0; ic.tile = 0;
++  load_item(ic);
++  Cur cc = ic;
++#pragma unroll
++  for (int s = 0; s < STAGES - 1; ++s) {
++    issue(ic, s);
++    cp_commit();
++    advance(ic);
++  }
++
++  float acc[ACC][MTW][NB][4];
++#pragma unroll
++  for (int a = 0; a < ACC; ++a)
++#pragma unroll
++    for (int m = 0; m < MTW; ++m)
++#pragma unroll
++      for (int n = 0; n < NB; ++n)
++#pragma unroll
++        for (int j = 0; j < 4; ++j) acc[a][m][n][j] = 0.f;
++
++  int slot = 0;
++  while (cc.w < total_items) {
++    cp_wait<STAGES - 2>();
++    __syncthreads();
++    {
++      int ns = slot + STAGES - 1;
++      if (ns >= STAGES) ns -= STAGES;
++      issue(ic, ns);
++      cp_commit();
++      advance(ic);
++    }
++    const int valid = min(NT, cc.c - cc.ch * NT);
++    const int nact = (valid + 7) >> 3;
++    {
++      const uint8_t* st = smem + slot * C::STAGE;
++      const uint8_t* sst = st + C::W_STAGE;
++      const uint8_t* xst = sst + C::S_STAGE;
++#pragma unroll
++      for (int jk = 0; jk < 4 / KS; ++jk) {
++        const int kc = ks + jk * KS;
++        uint32_t A[MTW][4][4];
++#pragma unroll
++        for (int m = 0; m < MTW; ++m) {
++          const int mi = wt * MTW + m;
++          const uint4 wq = *reinterpret_cast<const uint4*>(st + ((mi * 4 + kc) * 32 + lane) * 16);
++          const uint32_t sb = *reinterpret_cast<const uint16_t*>(sst + (mi * 4 + kc) * 64 + lane * 2);
++          const uint32_t u = __byte_perm(sb, 0u, 0x4140);
++          const uint32_t v = ((u << 4) & 0x07F007F0u) + 0x77007700u;
++          const uint32_t sg = __byte_perm(v, 0u, 0x1010);
++          const uint32_t sg8 = __byte_perm(v, 0u, 0x3232);
++          const uint32_t qs[4] = {wq.x, wq.y, wq.z, wq.w};
++#pragma unroll
++          for (int kb = 0; kb < 4; ++kb) {
++            const uint32_t q = qs[kb];
++            A[m][kb][0] = bmul2(q & 0x81C081C0u, sg);
++            A[m][kb][1] = bmul2((q << 3) & 0x81C081C0u, sg8);
++            A[m][kb][2] = bmul2(((q << 6) & 0x01C001C0u) | ((q << 2) & 0x80008000u), sg);
++            A[m][kb][3] = bmul2(((q >> 3) & 0x01C001C0u) | ((q << 1) & 0x80008000u), sg8);
++          }
++        }
++#pragma unroll
++        for (int n = 0; n < NB; ++n) {
++          if (n < nact) {
++            const uint8_t* xp = xst + (n * 8 + g) * XROW + kc * 128 + t * 32;
++            const uint4 x0 = *reinterpret_cast<const uint4*>(xp);
++            const uint4 x1 = *reinterpret_cast<const uint4*>(xp + 16);
++#pragma unroll
++            for (int m = 0; m < MTW; ++m) {
++              mma_bf16(acc[0][m][n], A[m][0][0], A[m][0][1], A[m][0][2], A[m][0][3], x0.x, x0.y);
++              mma_bf16(acc[1 % ACC][m][n], A[m][1][0], A[m][1][1], A[m][1][2], A[m][1][3], x0.z, x0.w);
++              mma_bf16(acc[2 % ACC][m][n], A[m][2][0], A[m][2][1], A[m][2][2], A[m][2][3], x1.x, x1.y);
++              mma_bf16(acc[3 % ACC][m][n], A[m][3][0], A[m][3][1], A[m][3][2], A[m][3][3], x1.z, x1.w);
++            }
++          }
++        }
++      }
++    }
++    if (cc.k == NK - 1) {
++      // ---- epilogue for (item, chunk) ----
++#pragma unroll
++      for (int a = 1; a < ACC; ++a)
++#pragma unroll
++        for (int m = 0; m < MTW; ++m)
++#pragma unroll
++          for (int n = 0; n < NB; ++n)
++#pragma unroll
++            for (int j = 0; j < 4; ++j) acc[0][m][n][j] += acc[a][m][n][j];
++      if (KS > 1) {
++        if (ks > 0) {
++#pragma unroll
++          for (int m = 0; m < MTW; ++m)
++#pragma unroll
++            for (int n = 0; n < NB; ++n)
++#pragma unroll
++              for (int j = 0; j < 4; ++j)
++                s_red[(((((ks - 1) * WT + wt) * MTW + m) * NB + n) * 4 + j) * 32 + lane] = acc[0][m][n][j];
++        }
++        __syncthreads();
++        if (ks == 0) {
++          for (int kk = 1; kk < KS; ++kk) {
++#pragma unroll
++            for (int m = 0; m < MTW; ++m)
++#pragma unroll
++              for (int n = 0; n < NB; ++n)
++#pragma unroll
++                for (int j = 0; j < 4; ++j)
++                  acc[0][m][n][j] += s_red[(((((kk - 1) * WT + wt) * MTW + m) * NB + n) * 4 + j) * 32 + lane];
++          }
++        }
++      }
++      const int tile = cc.tile;
++      const int* lst = s_list + s_start[cc.e] + cc.ch * NT;
++      const float al = p.alpha[cc.e];
++      if (ks != 0) {
++        // K-split partner warps: their partial sums were handed to warp ks == 0
++      } else if (MODE == 1) {
++#pragma unroll
++        for (int m = 0; m < MTW; ++m) {
++          const int mt = tile * C::TILE_MT + wt * MTW + m;
++          const int i = mt * 8 + g;
++#pragma unroll
++          for (int n = 0; n < NB; ++n) {
++            if (n < nact) {
++#pragma unroll
++              for (int h = 0; h < 2; ++h) {
++                const int col = n * 8 + 2 * t + h;
++                if (col < valid) {
++                  const int pr = lst[col];
++                  const float gt = bf16r(acc[0][m][n][h] * al);
++                  const float up = bf16r(acc[0][m][n][2 + h] * al);
++                  const float v = gt / (1.f + __expf(-gt)) * up;
++                  p.out[(size_t)pr * KDIM + i] = __float2bfloat16_rn(v);
++                }
++              }
++            }
++          }
++        }
++      } else {
++        float ssum[NB][2];
++#pragma unroll
++        for (int n = 0; n < NB; ++n) { ssum[n][0] = 0.f; ssum[n][1] = 0.f; }
++#pragma unroll
++        for (int m = 0; m < MTW; ++m) {
++          const int mt = tile * C::TILE_MT + wt * MTW + m;
++          const int o0 = mt * 16 + g, o1 = o0 + 8;
++          const float w0 = __bfloat162float(p.nw[o0]);
++          const float w1 = __bfloat162float(p.nw[o1]);
++#pragma unroll
++          for (int n = 0; n < NB; ++n) {
++            if (n < nact) {
++#pragma unroll
++              for (int h = 0; h < 2; ++h) {
++                const int col = n * 8 + 2 * t + h;
++                if (col < valid) {
++                  const int pr = lst[col];
++                  const __nv_bfloat16 y0 = __float2bfloat16_rn(acc[0][m][n][h] * al);
++                  const __nv_bfloat16 y1 = __float2bfloat16_rn(acc[0][m][n][2 + h] * al);
++                  p.out[(size_t)pr * KDIM + o0] = y0;
++                  p.out[(size_t)pr * KDIM + o1] = y1;
++                  const float z0 = __bfloat162float(y0) * w0;
++                  const float z1 = __bfloat162float(y1) * w1;
++                  ssum[n][h] += z0 * z0 + z1 * z1;
++                }
++              }
++            }
++          }
++        }
++#pragma unroll
++        for (int n = 0; n < NB; ++n) {
++          if (n < nact) {
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++              float v = ssum[n][h];
++              v += __shfl_xor_sync(0xffffffffu, v, 4);
++              v += __shfl_xor_sync(0xffffffffu, v, 8);
++              v += __shfl_xor_sync(0xffffffffu, v, 16);
++              const int col = n * 8 + 2 * t + h;
++              if (g == 0 && col < valid) atomicAdd(p.ss + lst[col], v);
++            }
++          }
++        }
++      }
++#pragma unroll
++      for (int a = 0; a < ACC; ++a)
++#pragma unroll
++        for (int m = 0; m < MTW; ++m)
++#pragma unroll
++          for (int n = 0; n < NB; ++n)
++#pragma unroll
++            for (int j = 0; j < 4; ++j) acc[a][m][n][j] = 0.f;
++    }
++    advance(cc);
++    slot = (slot + 1 == STAGES) ? 0 : slot + 1;
++  }
++  cp_wait<0>();
++}
++
++__global__ void __launch_bounds__(512) moe_finalize_kernel(
++    const __nv_bfloat16* __restrict__ y, const float* __restrict__ ss, const int* __restrict__ ids,
++    const float* __restrict__ tw, const __nv_bfloat16* __restrict__ nw, __nv_bfloat16* __restrict__ out,
++    int local_start) {
++  const int tok = blockIdx.x;
++  const int o = threadIdx.x * 8;
++  float w[8], acc[8];
++  {
++    const uint4 nv = *reinterpret_cast<const uint4*>(nw + o);
++    const __nv_bfloat16* nb = reinterpret_cast<const __nv_bfloat16*>(&nv);
++#pragma unroll
++    for (int j = 0; j < 8; ++j) { w[j] = __bfloat162float(nb[j]); acc[j] = 0.f; }
++  }
++#pragma unroll
++  for (int s = 0; s < 8; ++s) {
++    const int pr = tok * 8 + s;
++    const int e = ids[pr] - local_start;
++    if ((unsigned)e < 32u) {
++      const float r = tw[pr] * rsqrtf(ss[pr] * (1.f / 4096.f) + 1e-8f);
++      const uint4 yv = *reinterpret_cast<const uint4*>(y + (size_t)pr * KDIM + o);
++      const __nv_bfloat16* yb = reinterpret_cast<const __nv_bfloat16*>(&yv);
++#pragma unroll
++      for (int j = 0; j < 8; ++j) acc[j] += r * (__bfloat162float(yb[j]) * w[j]);
++    }
++  }
++  uint4 ov;
++  __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&ov);
++#pragma unroll
++  for (int j = 0; j < 8; ++j) ob[j] = __float2bfloat16_rn(acc[j]);
++  *reinterpret_cast<uint4*>(out + (size_t)tok * KDIM + o) = ov;
++}
++
++template <int MODE, int WT, int MTW, int NT, int STAGES, int KS, int ACC>
++void launch_t(const Params& p, cudaStream_t stream) {
++  using C = Cfg<MODE, WT, MTW, NT, STAGES, KS, ACC>;
++  auto kern = moe_gemm_kernel<MODE, WT, MTW, NT, STAGES, KS, ACC>;
++  const size_t smem = (size_t)C::SMEM_FIXED + (size_t)p.M * 8 * 4 + (size_t)32 * ((p.M + 31) / 32) * 4;
++  TORCH_CHECK(smem <= 232448, "moe_gemm: smem too large for M=", p.M);
++  static size_t smem_set = 0;
++  if (smem > smem_set) {
++    C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
++    smem_set = smem;
++  }
++  int bps = 0;
++  C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kern, C::NTHREADS, smem));
++  const int nsm = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
++  const int maxitems = (std::min(32, p.M * 8) + (p.M * 8 + NT - 1) / NT) * C::TPE;
++  const int grid = std::max(1, std::min(maxitems, std::max(1, bps) * nsm));
++  kern<<<grid, C::NTHREADS, smem, stream>>>(p);
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++
++template <int MODE, int WT, int MTW, int NT, int STAGES, int KS, int ACC>
++std::vector<int64_t> attrs_t() {
++  cudaFuncAttributes a;
++  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, moe_gemm_kernel<MODE, WT, MTW, NT, STAGES, KS, ACC>));
++  return {(int64_t)a.numRegs, (int64_t)a.localSizeBytes, (int64_t)a.maxThreadsPerBlock};
++}
++}  // namespace moe
++
++// id, WT, MTW, NT, STAGES, KS, ACC
++#define MOE_CFGS(X)            \
++  X(0, 4, 1, 8, 4, 1, 1)       \
++  X(1, 4, 2, 16, 4, 1, 1)      \
++  X(2, 4, 2, 32, 4, 1, 1)      \
++  X(3, 8, 2, 64, 3, 1, 1)      \
++  X(4, 4, 1, 8, 8, 1, 1)       \
++  X(5, 4, 1, 8, 8, 2, 2)       \
++  X(6, 4, 2, 16, 7, 1, 1)      \
++  X(7, 4, 2, 16, 7, 2, 2)      \
++  X(8, 4, 2, 32, 5, 1, 1)
++
++void moe_gemm(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W,
++              torch::Tensor S, torch::Tensor alpha, torch::Tensor out, torch::Tensor ss,
++              torch::Tensor nw, int64_t local_start, int64_t layout) {
++  moe::Params p;
++  p.B = reinterpret_cast<const uint8_t*>(B.data_ptr());
++  p.ids = ids.data_ptr<int>();
++  p.W = reinterpret_cast<const uint4*>(W.data_ptr());
++  p.S = reinterpret_cast<const uint8_t*>(S.data_ptr());
++  p.alpha = alpha.data_ptr<float>();
++  p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
++  p.ss = ss.data_ptr<float>();
++  p.nw = reinterpret_cast<const __nv_bfloat16*>(nw.data_ptr());
++  p.M = (int)ids.size(0);
++  p.local_start = (int)local_start;
++  p.layout = (int)layout;
++  cudaStream_t st = at::cuda::getCurrentCUDAStream();
++  TORCH_CHECK(mode == 1 || mode == 2, "moe_gemm: bad mode ", mode);
++  switch ((int)cfg) {
++#define MOE_LAUNCH(id, ...)                                         \
++    case id:                                                        \
++      if (mode == 1) moe::launch_t<1, __VA_ARGS__>(p, st);          \
++      else moe::launch_t<2, __VA_ARGS__>(p, st);                    \
++      break;
++    MOE_CFGS(MOE_LAUNCH)
++#undef MOE_LAUNCH
++    default: TORCH_CHECK(false, "moe_gemm: bad cfg ", cfg);
++  }
++}
++
++std::vector<int64_t> moe_attrs(int64_t mode, int64_t cfg) {
++  switch ((int)cfg) {
++#define MOE_ATTRS(id, ...)                                          \
++    case id: return mode == 1 ? moe::attrs_t<1, __VA_ARGS__>() : moe::attrs_t<2, __VA_ARGS__>();
++    MOE_CFGS(MOE_ATTRS)
++#undef MOE_ATTRS
++    default: TORCH_CHECK(false, "moe_attrs: bad cfg ", cfg);
++  }
++  return {};
++}
++
++void moe_finalize(torch::Tensor y, torch::Tensor ss, torch::Tensor ids, torch::Tensor tw,
++                  torch::Tensor nw, torch::Tensor out, int64_t local_start) {
++  const int M = (int)ids.size(0);
++  cudaStream_t st = at::cuda::getCurrentCUDAStream();
++  moe::moe_finalize_kernel<<<M, 512, 0, st>>>(
++      reinterpret_cast<const __nv_bfloat16*>(y.data_ptr()), ss.data_ptr<float>(), ids.data_ptr<int>(),
++      tw.data_ptr<float>(), reinterpret_cast<const __nv_bfloat16*>(nw.data_ptr()),
++      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), (int)local_start);
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++"""
++
++_MAGPOS = (6, 22, 3, 19, 0, 16, 9, 25)
++_SGNPOS = (15, 31, 12, 28, 13, 29, 14, 30)
++
++
++def _pack_codes(wb):
++    """uint8 [N, K/2] (rows in final order) -> int32 words in [mt][kc][g][t][kb] order."""
++    n, k2 = wb.shape
++    k = 2 * k2
++    c = torch.stack((wb & 15, wb >> 4), dim=-1).reshape(n, k)
++    c = c.view(n // 16, 2, 8, k // 64, 4, 4, 2, 2).permute(0, 3, 2, 4, 5, 6, 1, 7).reshape(-1, 8)
++    c = c.to(torch.int64)
++    word = torch.zeros(c.shape[0], dtype=torch.int64, device=wb.device)
++    for i in range(8):
++        ci = c[:, i]
++        word |= ((ci & 7) << _MAGPOS[i]) | (((ci >> 3) & 1) << _SGNPOS[i])
++    word = torch.where(word >= 2 ** 31, word - 2 ** 32, word).to(torch.int32)
++    return word
++
++
++def _pack_scales(sf):
++    """fp8 [N, K/16] -> uint8 in [mt][kc][g][t][h] order."""
++    n, k16 = sf.shape
++    b = sf if sf.dtype == torch.uint8 else sf.view(torch.uint8)
++    return b.reshape(n // 16, 2, 8, k16 // 4, 4).permute(0, 3, 2, 4, 1).contiguous().reshape(-1)
++
++
++def _gateup_rows(x):
++    """[8192, ...] gate rows then up rows -> per m16 tile: 8 gate rows, then the 8 matching up rows."""
++    n = x.shape[0]
++    return x.reshape(2, n // 16, 8, *x.shape[1:]).transpose(0, 1).reshape(x.shape)
++
++
++def _wgmma_ss_decls(ns):
++    src = ["template <int N> DEVI void wgmma_ss(float* d, uint64_t da, uint64_t db);\n"]
++    for n in ns:
++        r = n // 2
++        dl = ",".join("%" + str(i) for i in range(r))
++        asm = ("{\\n.reg .pred p;\\nsetp.ne.b32 p, %" + str(r + 2) + ", 0;\\n"
++               "wgmma.mma_async.sync.aligned.m64n" + str(n) + "k16.f32.bf16.bf16 {" + dl + "}, %" + str(r) +
++               ", %" + str(r + 1) + ", p, 1, 1, 0, 0;\\n}\\n")
++        outs = ", ".join('"+f"(d[' + str(i) + '])' for i in range(r))
++        src.append("template <> DEVI void wgmma_ss<" + str(n) + ">(float* d, uint64_t da, uint64_t db) {\n"
++                   '  asm volatile("' + asm + '" : ' + outs + ' : "l"(da), "l"(db), "r"(1));\n}\n')
++    return "".join(src)
++
++
++def _wgmma_decls(ns):
++    src = ["template <int N> DEVI void wgmma_rs(float* d, const uint32_t (&a)[4], uint64_t desc, int scd);\n"]
++    for n in ns:
++        r = n // 2
++        dl = ",".join("%" + str(i) for i in range(r))
++        asm = ("{\\n.reg .pred p;\\nsetp.ne.b32 p, %" + str(r + 5) + ", 0;\\n"
++               "wgmma.mma_async.sync.aligned.m64n" + str(n) + "k16.f32.bf16.bf16 {" + dl + "}, {%" + str(r) +
++               ",%" + str(r + 1) + ",%" + str(r + 2) + ",%" + str(r + 3) + "}, %" + str(r + 4) +
++               ", p, 1, 1, 0;\\n}\\n")
++        outs = ", ".join('"+f"(d[' + str(i) + '])' for i in range(r))
++        src.append("template <> DEVI void wgmma_rs<" + str(n) + ">(float* d, const uint32_t (&a)[4], uint64_t desc, int scd) {\n"
++                   '  asm volatile("' + asm + '" : ' + outs +
++                   ' : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc), "r"(scd));\n}\n')
++    return "".join(src)
++
++
++WG_HEAD = r"""
++namespace wg {
++constexpr int KDIM = 4096;
++constexpr int WST = 18432;    // W stage: 128 rows x 256 K = 4 k64 blocks x 8 m16 tiles x 576 B (_pack_nat)
++constexpr int SW = 6;         // W ring stages (110.6 KB)
++constexpr int XRING = 98304;  // X ring bytes; stage = NT tokens x 128 K bf16
++constexpr int NMISC = 136;    // ints: cnt[32] start[33] active[32] istart[33] misc[6]
++
++DEVI uint32_t su32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
++DEVI void mbar_init(uint32_t a, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(a), "r"(c) : "memory"); }
++DEVI void mbar_expect_tx(uint32_t a, uint32_t tx) {
++  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" :: "r"(a), "r"(tx) : "memory");
++}
++DEVI void mbar_arrive(uint32_t a) { asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(a) : "memory"); }
++DEVI bool mbar_try(uint32_t a, uint32_t par) {
++  uint32_t ok;
++  asm volatile("{\n.reg .pred p;\nmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
++               : "=r"(ok) : "r"(a), "r"(par) : "memory");
++  return ok != 0;
++}
++DEVI void mbar_wait(uint32_t a, uint32_t par) { while (!mbar_try(a, par)) {} }
++DEVI bool mbar_test(uint32_t a, uint32_t par) {   // non-blocking probe (acquire on success)
++  uint32_t ok;
++  asm volatile("{\n.reg .pred p;\nmbarrier.test_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
++               : "=r"(ok) : "r"(a), "r"(par) : "memory");
++  return ok != 0;
++}
++DEVI void bulk_g2s_ef(uint32_t dst, const void* src, uint32_t bytes, uint32_t mbar, uint64_t pol) {
++  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n"
++               :: "r"(dst), "l"(src), "r"(bytes), "r"(mbar), "l"(pol) : "memory");
++}
++DEVI void cpa16(uint32_t dst, const void* src, int nbytes) {
++  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(nbytes) : "memory");
++}
++DEVI void cpa_arrive(uint32_t bar) { asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" :: "r"(bar) : "memory"); }
++DEVI void fence_async() { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
++DEVI uint32_t bmul2(uint32_t a, uint32_t b) {
++  uint32_t d;
++  asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(d) : "r"(a), "r"(b), "r"(0x80008000u));
++  return d;
++}
++DEVI float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
++DEVI uint64_t make_desc(uint32_t addr, uint32_t lbo, uint32_t sbo) {
++  return (uint64_t)((addr & 0x3FFFF) >> 4) | ((uint64_t)(lbo >> 4) << 16) | ((uint64_t)(sbo >> 4) << 32);
++}
++DEVI void wg_fence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
++DEVI void wg_commit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
++template <int N> DEVI void wg_wait() { asm volatile("wgmma.wait_group.sync.aligned %0;\n" :: "n"(N) : "memory"); }
++"""
++
++WG_BODY = r"""
++// natural-K dequant of one k16 step: q = packed word, s8 = {row g kb0..3, row g+8 kb0..3}
++template <int KB> DEVI void dq_step(uint32_t q, uint2 s8, uint32_t (&a)[4]) {
++  const uint32_t u = __byte_perm(s8.x, s8.y, KB | ((KB + 4) << 8));
++  const uint32_t v = ((u << 4) & 0x07F007F0u) + 0x77007700u;
++  const uint32_t sg = __byte_perm(v, 0u, 0x1010), sg8 = __byte_perm(v, 0u, 0x3232);
++  a[0] = bmul2(q & 0x81C081C0u, sg);
++  a[1] = bmul2((q << 3) & 0x81C081C0u, sg8);
++  a[2] = bmul2(((q << 6) & 0x01C001C0u) | ((q << 2) & 0x80008000u), sg);
++  a[3] = bmul2(((q >> 3) & 0x01C001C0u) | ((q << 1) & 0x80008000u), sg8);
++}
++
++// one k64 block: 4 x wgmma m64nNk16, B = X in the no-swizzle K-major layout (LBO 128 B along K, SBO 1024 B per 8 tokens)
++template <int N> DEVI void mma_k64(float* acc, const uint32_t (&a)[4][4], uint32_t xb) {
++  wgmma_rs<N>(acc, a[0], make_desc(xb, 128, 1024), 1);
++  wgmma_rs<N>(acc, a[1], make_desc(xb + 256, 128, 1024), 1);
++  wgmma_rs<N>(acc, a[2], make_desc(xb + 512, 128, 1024), 1);
++  wgmma_rs<N>(acc, a[3], make_desc(xb + 768, 128, 1024), 1);
++}
++template <int N> DEVI void mma_k64_ss(float* acc, uint32_t ab, uint32_t xb) {
++#pragma unroll
++  for (int s = 0; s < 4; ++s) wgmma_ss<N>(acc, make_desc(ab + s * 256, 128, 1024), make_desc(xb + s * 256, 128, 1024));
++}
++template <int NT, int C = 1> DEVI void mma_sw_ss(int nb8, float* acc, uint32_t ab, uint32_t xb) {
++  if (nb8 == C) mma_k64_ss<C * 8>(acc, ab, xb);
++  else if constexpr (C < NT / 8) mma_sw_ss<NT, C + 1>(nb8, acc, ab, xb);
++}
++DEVI void stsm4(uint32_t addr, const uint32_t (&r)[4]) {
++  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
++               :: "r"(addr), "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]) : "memory");
++}
++template <int NT, int C = 1> DEVI void mma_sw(int nb8, float* acc, const uint32_t (&a)[4][4], uint32_t xb) {
++  if (nb8 == C) mma_k64<C * 8>(acc, a, xb);
++  else if constexpr (C < NT / 8) mma_sw<NT, C + 1>(nb8, acc, a, xb);
++}
++
++DEVI void mma16816(float* c, const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
++  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++}
++DEVI void ldsm4(uint32_t addr, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
++               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr) : "memory");
++}
++
++struct P {
++  const uint8_t* B;          // MODE1: hidden [M, 4096] bf16 (row = token); MODE2: inter [M*8, 4096] bf16 (row = pair)
++  const int* ids;            // [M*8]
++  const uint8_t* W;          // _pack_nat weights [32][tiles][64][8][576]
++  const float* alpha;        // [32] global scale * 256
++  __nv_bfloat16* out;        // MODE1: inter; MODE2: y
++  float* ss;                 // [M*8] sum of squares of y*(1+w)
++  const __nv_bfloat16* nw;   // [4096] bf16(1 + post_norm_w)
++  float* wsp;                // stream-K partials [nsm][2][CW][128 thr][NT/2]
++  int* cnt;                  // stream-K arrival counters [items][CW], self-resetting (zero between launches)
++  long long nwsp, ncnt;
++  int M;
++  int local_start;
++};
++
++template <int NT, int CW, int AM, int RING> struct WCfg {
++  static constexpr int XKB = AM == 2 ? 1 : 2;            // k64 blocks per X stage
++  static constexpr int XST = NT * 128 * XKB;
++  // RING: 0 = 6 W stages + 96 KB X ring; 1 = 10 W stages + 24 KB X; 2 = 9 W stages + 32 KB X
++  static constexpr int XR = AM == 1 ? 49152 : (RING == 1 ? 24576 : RING == 2 ? 32768 : XRING);   // X ring bytes
++  static constexpr int SX = XR / XST;
++  static constexpr int SWN = AM == 1 ? 5 : (RING == 1 ? 10 : RING == 2 ? 9 : SW);              // W ring stages
++  static constexpr int AB = AM == 1 ? CW * 2 * 8192 : 0;      // SS: per-WG double-buffered bf16 A tile (64 x 64)
++  static constexpr int FIXED = SWN * WST + XR + AB + (2 * SWN + 2 * SX) * 8 + NMISC * 4;
++};
++
++DEVI void wg_bar(int id) { asm volatile("bar.sync %0, 128;\n" :: "r"(id) : "memory"); }
++
++// K permutation inside a 64-chunk (PK): MMA position L <-> physical k P (lane t's 16 K = one scale group)
++DEVI int pk_phys(int L) { return 16 * ((L >> 1) & 3) + 4 * (L >> 4) + 2 * ((L >> 3) & 1) + (L & 1); }
++DEVI int pk_pos(int P) { return 16 * ((P >> 2) & 3) + 8 * ((P >> 1) & 1) + 2 * ((P >> 4) & 3) + (P & 1); }
++
++// x_perm[tok][c*64 + L] = x[tok][c*64 + pk_phys(L)]  (4-byte pairs)
++__global__ void __launch_bounds__(256) xperm_kernel(const uint32_t* __restrict__ x, uint32_t* __restrict__ y) {
++  const size_t row = (size_t)blockIdx.x * 2048;
++#pragma unroll
++  for (int i = 0; i < 8; ++i) {
++    const int lp = threadIdx.x + i * 256;          // logical pair
++    const int L = (lp & 31) * 2, c = lp >> 5;
++    y[row + lp] = x[row + c * 32 + (pk_phys(L) >> 1)];
++  }
++}
++
++// 128 + CW*128 threads: warp 0 = weight producer (bulk copies), warps 1-3 = activation producers (cp.async
++// gathers), then CW consumer warpgroups of 64 weight rows each. Work item = (expert, token chunk, CW*64-row tile);
++// stream-K: the items' W stages (units) are split evenly over the grid; split items are summed by their last segment.
++// PK: K-permuted packing (one scale pair per lane per k64). DBG (timing only): 3 = no HBM weight traffic.
++template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT>
++__global__ void __launch_bounds__(128 + CW * 128, 1) wg_kernel(const P p) {
++  constexpr int NTH = 128 + CW * 128;
++  constexpr int ROWS = CW * 64 * MW;          // MW m16 tiles per consumer warp (MW > 1 only for mma.sync)
++  constexpr int NSUB = ROWS / 128;            // 128-row subtiles per item
++  constexpr int TPE = (MODE == 1 ? 8192 : 4096) / ROWS;
++  constexpr int KBS = 4 / NSUB;               // k64 blocks per W stage (18 KB)
++  constexpr int NWS = 64 / KBS;               // W stages (units) per item
++  constexpr int SUBB = KBS * 4608;            // bytes per 128-row subtile per stage
++  using WC = WCfg<NT, CW, AM, RING>;
++  constexpr int XST = WC::XST;
++  constexpr int SX = WC::SX;
++  constexpr int SW = WC::SWN;
++  constexpr int NCW = CW * 4;                 // consumer warps
++  constexpr int NA = NT / 2;
++  constexpr int XKB = WC::XKB;
++  static_assert(!CT || AM == 2, "CT layout only wired for the mma.sync path");
++  static_assert(KBS >= 1 && KBS % XKB == 0 && (AM == 2 || MW == 1) && (AM != 2 || PK), "bad wg config");
++  extern __shared__ __align__(1024) uint8_t smem[];
++  uint8_t* sw = smem;
++  uint8_t* sx = smem + SW * WST;
++  uint8_t* sa = sx + WC::XR;
++  uint64_t* wfull = reinterpret_cast<uint64_t*>(sa + WC::AB);
++  uint64_t* wempty = wfull + SW;
++  uint64_t* xfull = wempty + SW;
++  uint64_t* xempty = xfull + SX;
++  int* s_cnt = reinterpret_cast<int*>(xempty + SX);
++  int* s_start = s_cnt + 32;
++  int* s_active = s_start + 33;
++  int* s_istart = s_active + 32;
++  int* s_misc = s_istart + 33;
++  int* s_list = s_misc + 6;
++  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
++  const int npairs = p.M * 8;
++  const int nw = (p.M + 31) >> 5;
++  unsigned* s_bits = reinterpret_cast<unsigned*>(s_list + npairs);
++
++  if (tid == 0) {
++    // v9: mma.sync consumers release with every lane arriving (no __syncwarp), so "empty" counts threads
++    constexpr uint32_t ECNT = AM == 2 ? NCW * 32 : NCW;
++    for (int s = 0; s < SW; ++s) { mbar_init(su32(wfull + s), 1); mbar_init(su32(wempty + s), ECNT); }
++    for (int s = 0; s < SX; ++s) { mbar_init(su32(xfull + s), 96); mbar_init(su32(xempty + s), ECNT); }
++    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
++  }
++  // ---- per-CTA deterministic sort of local (token, slot) pairs by expert, token order (as v2) ----
++  if (tid < 32) s_cnt[tid] = 0;
++  for (int i = tid; i < 32 * nw; i += NTH) s_bits[i] = 0u;
++  __syncthreads();
++  for (int i = tid; i < npairs; i += NTH) {
++    const int e = p.ids[i] - p.local_start;
++    if ((unsigned)e < 32u) {
++      const int tk = i >> 3;
++      atomicAdd(&s_cnt[e], 1);
++      atomicOr(&s_bits[e * nw + (tk >> 5)], 1u << (tk & 31));
++    }
++  }
++  __syncthreads();
++  if (warp == 0) {
++    const int c = s_cnt[lane];
++    int incl = c;
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++      const int v = __shfl_up_sync(0xffffffffu, incl, o);
++      if (lane >= o) incl += v;
++    }
++    s_start[lane] = incl - c;
++    if (lane == 31) s_start[32] = incl;
++    const unsigned m = __ballot_sync(0xffffffffu, c > 0);
++    const int nch = (c + NT - 1) / NT;
++    int inc2 = nch;
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++      const int v = __shfl_up_sync(0xffffffffu, inc2, o);
++      if (lane >= o) inc2 += v;
++    }
++    if (c > 0) {
++      const int j = __popc(m & ((1u << lane) - 1u));
++      s_active[j] = lane;
++      s_istart[j] = (inc2 - nch) * TPE;
++    }
++    if (lane == 0) s_misc[0] = __popc(m);
++    if (lane == 31) s_misc[1] = inc2 * TPE;
++  }
++  __syncthreads();
++  for (int i = tid; i < npairs; i += NTH) {
++    const int e = p.ids[i] - p.local_start;
++    if ((unsigned)e < 32u) {
++      const int tk = i >> 3;
++      const unsigned* row = s_bits + e * nw;
++      int rank = __popc(row[tk >> 5] & ((1u << (tk & 31)) - 1u));
++      for (int w2 = 0; w2 < (tk >> 5); ++w2) rank += __popc(row[w2]);
++      s_list[s_start[e] + rank] = i;
++    }
++  }
++  __syncthreads();
++  const int n_active = s_misc[0];
++  const int total = s_misc[1];
++  if (MODE == 1 && blockIdx.x == 0) {
++    for (int i = tid; i < s_start[32]; i += NTH) p.ss[s_list[i]] = 0.f;
++  }
++  // stream-K range of this CTA
++  const long long U = (long long)total * NWS;
++  const int G = gridDim.x;
++  const int u0 = (int)((long long)blockIdx.x * U / G);
++  const int u1 = (int)((long long)(blockIdx.x + 1) * U / G);
++  if (u0 >= u1) return;
++
++  auto decode = [&](int w, int& e, int& ch, int& tile) {
++    int j = 0;
++    while (j + 1 < n_active && s_istart[j + 1] <= w) ++j;
++    e = s_active[j];
++    const int r = w - s_istart[j];
++    ch = r / TPE;
++    tile = r - ch * TPE;
++  };
++
++  if (warp == 0) {
++    // ---------------- weight producer ----------------
++    if (lane == 0) {
++      uint64_t pol;
++      asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
++      int slot = 0;
++      uint32_t ph = 0;
++      for (int u = u0; u < u1;) {
++        const int item = u / NWS, s0 = u - item * NWS, s1 = min(NWS, s0 + (u1 - u));
++        int e, ch, tile;
++        decode(item, e, ch, tile);
++        const uint8_t* src = p.W + ((size_t)e * (MODE == 1 ? 64 : 32) + (size_t)tile * NSUB) * (64 * 4608);
++        for (int s = s0; s < s1; ++s) {
++          mbar_wait(su32(wempty + slot), ph ^ 1);
++          if (DBG == 3) {
++            mbar_arrive(su32(wfull + slot));
++          } else {
++            mbar_expect_tx(su32(wfull + slot), WST);
++            if (CT) {   // CT: ROWS-row tile packed contiguously per k64 -> one WST-byte copy per stage
++              bulk_g2s_ef(su32(sw + slot * WST), src + (size_t)s * WST, WST, su32(wfull + slot), pol);
++            } else {
++#pragma unroll
++              for (int b = 0; b < NSUB; ++b)
++                bulk_g2s_ef(su32(sw + slot * WST + b * SUBB), src + (size_t)b * (64 * 4608) + s * SUBB, SUBB,
++                            su32(wfull + slot), pol);
++            }
++          }
++          if (++slot == SW) { slot = 0; ph ^= 1; }
++        }
++        u += s1 - s0;
++      }
++    }
++  } else if (warp < 4) {
++    // ---------------- activation producers: gather token rows, 128 K per stage ----------------
++    const int xt = tid - 32;
++    int slot = 0;
++    uint32_t ph = 0;
++    for (int u = u0; u < u1;) {
++      const int item = u / NWS, s0 = u - item * NWS, s1 = min(NWS, s0 + (u1 - u));
++      int e, ch, tile;
++      decode(item, e, ch, tile);
++      const int valid = min(NT, s_cnt[e] - ch * NT);
++      const int nrow = (valid + 7) & ~7;
++      const int* lst = s_list + s_start[e] + ch * NT;
++      for (int s = s0 * (KBS / XKB); s < s1 * (KBS / XKB); ++s) {
++        mbar_wait(su32(xempty + slot), ph ^ 1);
++        const uint32_t base = su32(sx + slot * XST);
++        for (int q = xt; q < nrow * 8 * XKB; q += 96) {
++          const int r = ((q / (64 * XKB)) << 3) | (q & 7);
++          const int j = (q >> 3) & (8 * XKB - 1);
++          const uint32_t dst = base + (j >> 3) * (NT * 128) + (r >> 3) * 1024 + (j & 7) * 128 + (r & 7) * 16;
++          if (r < valid) {
++            const int row = MODE == 1 ? (lst[r] >> 3) : lst[r];
++            cpa16(dst, p.B + (size_t)row * (KDIM * 2) + s * (128 * XKB) + j * 16, 16);
++          } else {
++            cpa16(dst, p.B, 0);
++          }
++        }
++        cpa_arrive(su32(xfull + slot));
++        if (++slot == SX) { slot = 0; ph ^= 1; }
++      }
++      u += s1 - s0;
++    }
++  } else {
++    // ---------------- consumers ----------------
++    const int cw = (warp >> 2) - 1;
++    const int wq = warp - 4;                  // consumer warp index
++    const int wtid = tid & 127;
++    float acc[MW][NA];
++    uint32_t A[2][4][4];
++    unsigned long long tb[8] = {0, 0, 0, 0, 0, 0, 0, 0};   // DBG4: clock64 buckets
++    long long tl = 0, nblk = 0;
++    auto ts = [&](int k) {
++      if constexpr (DBG == 4) { const long long tn = clock64(); tb[k] += tn - tl; tl = tn; }
++    };
++    int wslot = 0, xslot = 0;
++    uint32_t wph = 0, xph = 0;
++    for (int u = u0; u < u1;) {
++      const int item = u / NWS, s0 = u - item * NWS, s1 = min(NWS, s0 + (u1 - u));
++      int e, ch, tile;
++      decode(item, e, ch, tile);
++      const int valid = min(NT, s_cnt[e] - ch * NT);
++      const int nb8 = (valid + 7) >> 3;
++      const int* lst = s_list + s_start[e] + ch * NT;
++#pragma unroll
++      for (int m = 0; m < MW; ++m)
++#pragma unroll
++        for (int i = 0; i < NA; ++i) acc[m][i] = 0.f;
++      if (DBG == 4) tl = clock64();
++      if constexpr (AM == 2) {
++        // ---- mma.sync m16n8k16, MW m16 tiles per warp (B fragments shared), SPLIT accumulators over k16 steps.
++        //      Software-pipelined: the next k64 block's packed codes/scales are loaded before this block's math. ----
++        constexpr int SPL = SPLIT;
++        float acc2[MW][SPL == 2 ? NA : 1];
++#pragma unroll
++        for (int m = 0; m < MW; ++m)
++#pragma unroll
++          for (int i = 0; i < (SPL == 2 ? NA : 1); ++i) acc2[m][i] = 0.f;
++        const int nblk_seg = (s1 - s0) * KBS;
++        uint4 qn[MW];
++        uint32_t sn[MW];
++        auto load_codes = [&](int kk) {
++#pragma unroll
++          for (int m = 0; m < MW; ++m) {
++            const int mi = wq * MW + m;
++            const uint8_t* blk = CT ? sw + wslot * WST + kk * (NSUB * 4608) + mi * 576
++                                    : sw + wslot * WST + (mi >> 3) * SUBB + kk * 4608 + (mi & 7) * 576;
++            qn[m] = *reinterpret_cast<const uint4*>(blk + lane * 16);
++            sn[m] = *reinterpret_cast<const uint16_t*>(blk + 512 + lane * 2);
++          }
++        };
++        mbar_wait(su32(wfull + wslot), wph);
++        load_codes(0);
++        int kk = 0;
++        for (int bi = 0; bi < nblk_seg; ++bi) {
++          uint4 q[MW];
++          uint32_t s2[MW];
++#pragma unroll
++          for (int m = 0; m < MW; ++m) { q[m] = qn[m]; s2[m] = sn[m]; }
++          int kn = kk + 1;
++          if (kn == KBS) {   // W stage fully copied to registers: every lane releases its own reads
++            kn = 0;
++            mbar_arrive(su32(wempty + wslot));
++            if (++wslot == SW) { wslot = 0; wph ^= 1; }
++          }
++          // v9 split-phase wait: probe the next W stage and this X stage now, dequantize (independent of both),
++          // and block only if a probe failed, so the barrier latency overlaps the dequant.
++          const bool more = bi + 1 < nblk_seg;
++          const bool wok = !(more && kn == 0) || mbar_test(su32(wfull + wslot), wph);
++          const bool xok = mbar_test(su32(xfull + xslot), xph);
++          ts(0);
++          uint32_t a[MW][4][4];
++#pragma unroll
++          for (int m = 0; m < MW; ++m) {
++            const uint32_t v = ((__byte_perm(s2[m], 0u, 0x0100) << 4) & 0x07F007F0u) + 0x77007700u;
++            const uint32_t sg = __byte_perm(v, 0u, 0x1010), sg8 = __byte_perm(v, 0u, 0x3232);
++            const uint32_t w4[4] = {q[m].x, q[m].y, q[m].z, q[m].w};
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++              const uint32_t w = w4[i];
++              a[m][i][0] = bmul2(w & 0x81C081C0u, sg);
++              a[m][i][1] = bmul2((w << 3) & 0x81C081C0u, sg8);
++              a[m][i][2] = bmul2(((w << 6) & 0x01C001C0u) | ((w << 2) & 0x80008000u), sg);
++              a[m][i][3] = bmul2(((w >> 3) & 0x01C001C0u) | ((w << 1) & 0x80008000u), sg8);
++            }
++          }
++          if (more) {
++            if (!wok) mbar_wait(su32(wfull + wslot), wph);
++            load_codes(kn);
++          }
++          if (!xok) mbar_wait(su32(xfull + xslot), xph);
++          const uint32_t xb = su32(sx + xslot * XST);
++          ts(1);
++          ts(4);
++          const uint32_t xa = xb + (lane >> 3) * 128 + (lane & 7) * 16;
++#pragma unroll
++          for (int n = 0; n < NT / 8; ++n) {
++            if (n < nb8) {
++              uint32_t r0, r1, r2, r3, r4, r5, r6, r7;
++              ldsm4(xa + n * 1024, r0, r1, r2, r3);
++              ldsm4(xa + n * 1024 + 512, r4, r5, r6, r7);
++#pragma unroll
++              for (int m = 0; m < MW; ++m) {
++                float* c1 = acc[m];
++                float* c2 = SPL == 2 ? acc2[m] : acc[m];
++                mma16816(c1 + n * 4, a[m][0], r0, r1);
++                mma16816(c2 + n * 4, a[m][1], r2, r3);
++                mma16816(c1 + n * 4, a[m][2], r4, r5);
++                mma16816(c2 + n * 4, a[m][3], r6, r7);
++              }
++            }
++          }
++          mbar_arrive(su32(xempty + xslot));   // every lane, after its own LDSMs
++          if (++xslot == SX) { xslot = 0; xph ^= 1; }
++          ts(5);
++          ++nblk;
++          kk = kn;
++        }
++        if (SPL == 2) {
++#pragma unroll
++          for (int m = 0; m < MW; ++m)
++#pragma unroll
++            for (int i = 0; i < NA; ++i) acc[m][i] += acc2[m][(SPL == 2) ? i : 0];
++        }
++      } else {
++        // ---- wgmma (RS: A from registers; SS: A staged to smem by stmatrix) ----
++        const int boff = (wq >> 3) * SUBB + (wq & 7) * 576;   // this warp's m16 tile in a stage
++        int xcur = 0, xprev = 0;
++        uint32_t xb = 0;
++        for (int ws = s0; ws < s1; ++ws) {
++          mbar_wait(su32(wfull + wslot), wph);
++          ts(0);
++#pragma unroll
++          for (int kk = 0; kk < KBS; ++kk) {
++            const int b = (ws - s0) * KBS + kk;     // k64 block within the segment; kk parity == b parity
++            if ((kk & 1) == 0) {
++              mbar_wait(su32(xfull + xslot), xph);
++              fence_async();
++              xb = su32(sx + xslot * XST);
++              xprev = xcur;
++              xcur = xslot;
++              if (++xslot == SX) { xslot = 0; xph ^= 1; }
++              ts(1);
++            }
++            const uint8_t* blk = sw + wslot * WST + kk * 4608 + boff;
++            const uint4 q = *reinterpret_cast<const uint4*>(blk + lane * 16);
++            uint2 s8 = make_uint2(0u, 0u);
++            uint32_t sg = 0, sg8 = 0;
++            if (PK) {
++              const uint32_t s2 = *reinterpret_cast<const uint16_t*>(blk + 512 + lane * 2);
++              const uint32_t v = ((__byte_perm(s2, 0u, 0x0100) << 4) & 0x07F007F0u) + 0x77007700u;
++              sg = __byte_perm(v, 0u, 0x1010);
++              sg8 = __byte_perm(v, 0u, 0x3232);
++            } else {
++              s8 = *reinterpret_cast<const uint2*>(blk + 512 + g * 8);
++            }
++            ts(2);
++            if (kk == KBS - 1) {
++              __syncwarp();
++              if (lane == 0) mbar_arrive(su32(wempty + wslot));
++              if (++wslot == SW) { wslot = 0; wph ^= 1; }
++            }
++            wg_wait<1>();
++            if ((kk & 1) == 1 && b >= 3 && lane == 0) mbar_arrive(su32(xempty + xprev));
++            ts(3);
++            uint32_t (&a)[4][4] = A[kk & 1];
++            if (PK) {
++              const uint32_t w4[4] = {q.x, q.y, q.z, q.w};
++#pragma unroll
++              for (int i = 0; i < 4; ++i) {
++                const uint32_t w = w4[i];
++                a[i][0] = bmul2(w & 0x81C081C0u, sg);
++                a[i][1] = bmul2((w << 3) & 0x81C081C0u, sg8);
++                a[i][2] = bmul2(((w << 6) & 0x01C001C0u) | ((w << 2) & 0x80008000u), sg);
++                a[i][3] = bmul2(((w >> 3) & 0x01C001C0u) | ((w << 1) & 0x80008000u), sg8);
++              }
++            } else {
++              dq_step<0>(q.x, s8, a[0]);
++              dq_step<1>(q.y, s8, a[1]);
++              dq_step<2>(q.z, s8, a[2]);
++              dq_step<3>(q.w, s8, a[3]);
++            }
++            ts(4);
++            if (AM == 1) {
++              const uint32_t ab = su32(sa + (cw * 2 + (kk & 1)) * 8192);
++              const int mi = lane >> 3;
++              const uint32_t aw = ab + (2 * (warp & 3) + (mi & 1)) * 1024 + (mi >> 1) * 128 + (lane & 7) * 16;
++#pragma unroll
++              for (int st = 0; st < 4; ++st) stsm4(aw + st * 256, a[st]);
++              fence_async();
++              wg_bar(1 + cw);
++              wg_fence();
++              mma_sw_ss<NT>(nb8, acc[0], ab, xb + (kk & 1) * (NT * 128));
++              wg_commit();
++            } else {
++              wg_fence();
++              mma_sw<NT>(nb8, acc[0], a, xb + (kk & 1) * (NT * 128));
++              wg_commit();
++            }
++            ts(5);
++            ++nblk;
++          }
++        }
++        wg_wait<0>();
++        if (lane == 0) mbar_arrive(su32(xempty + xcur));
++      }
++      ts(6);
++      bool fin = true;
++      if (s0 != 0 || s1 != NWS) {
++        // ---- stream-K fixup: publish raw partial; the last segment to arrive sums all (in CTA order) ----
++        const long long ist = (long long)item * NWS, iend = ist + NWS;
++        const int bf = (int)(((ist + 1) * G - 1) / U), bl = (int)((iend * G - 1) / U);
++        auto slot_ptr = [&](int bb) {
++          const int sl = ((long long)bb * U / G) >= ist ? 0 : 1;
++          return p.wsp + ((size_t)(bb * 2 + sl) * CW + cw) * (128 * NA * MW) + (size_t)wtid * 4;
++        };
++        {
++          float* my = slot_ptr(blockIdx.x);
++#pragma unroll
++          for (int m = 0; m < MW; ++m)
++#pragma unroll
++            for (int i = 0; i < NA; i += 4)
++              *reinterpret_cast<float4*>(my + (m * NA + i) * 128) =
++                  make_float4(acc[m][i], acc[m][i + 1], acc[m][i + 2], acc[m][i + 3]);
++        }
++        __threadfence();
++        wg_bar(1 + cw);
++        if (wtid == 0) s_misc[2 + cw] = atomicAdd(p.cnt + item * CW + cw, 1);
++        wg_bar(1 + cw);
++        const int old = s_misc[2 + cw];
++        wg_bar(1 + cw);
++        fin = old == bl - bf;
++        if (fin) {
++          __threadfence();
++#pragma unroll
++          for (int m = 0; m < MW; ++m)
++#pragma unroll
++            for (int i = 0; i < NA; ++i) acc[m][i] = 0.f;
++          for (int bb = bf; bb <= bl; ++bb) {
++            const float* src = slot_ptr(bb);
++#pragma unroll
++            for (int m = 0; m < MW; ++m)
++#pragma unroll
++              for (int i = 0; i < NA; i += 4) {
++                const float4 v = __ldcg(reinterpret_cast<const float4*>(src + (m * NA + i) * 128));
++                acc[m][i] += v.x; acc[m][i + 1] += v.y; acc[m][i + 2] += v.z; acc[m][i + 3] += v.w;
++              }
++          }
++          if (wtid == 0) p.cnt[item * CW + cw] = 0;
++        }
++      }
++      if (fin) {
++        // ---------------- epilogue ----------------
++        const float al = p.alpha[e];
++#pragma unroll
++        for (int m = 0; m < MW; ++m) {
++          const int mt = tile * (ROWS / 16) + wq * MW + m;
++          if (MODE == 1) {
++            const int i0 = mt * 8 + g;
++            const int i = PK ? ((i0 & ~63) | pk_pos(i0 & 63)) : i0;
++#pragma unroll
++            for (int n = 0; n < NT / 8; ++n) {
++              if (n < nb8) {
++#pragma unroll
++                for (int h = 0; h < 2; ++h) {
++                  const int col = n * 8 + 2 * t + h;
++                  if (col < valid) {
++                    const float gt = bf16r(acc[m][n * 4 + h] * al);
++                    const float up = bf16r(acc[m][n * 4 + 2 + h] * al);
++                    p.out[(size_t)lst[col] * KDIM + i] = __float2bfloat16_rn(gt / (1.f + __expf(-gt)) * up);
++                  }
++                }
++              }
++            }
++          } else {
++            const int o0 = mt * 16 + g, o1 = o0 + 8;
++            const float w0 = __bfloat162float(p.nw[o0]);
++            const float w1 = __bfloat162float(p.nw[o1]);
++#pragma unroll
++            for (int n = 0; n < NT / 8; ++n) {
++              if (n < nb8) {
++#pragma unroll
++                for (int h = 0; h < 2; ++h) {
++                  const int col = n * 8 + 2 * t + h;
++                  float v = 0.f;
++                  if (col < valid) {
++                    const int pr = lst[col];
++                    const __nv_bfloat16 y0 = __float2bfloat16_rn(acc[m][n * 4 + h] * al);
++                    const __nv_bfloat16 y1 = __float2bfloat16_rn(acc[m][n * 4 + 2 + h] * al);
++                    p.out[(size_t)pr * KDIM + o0] = y0;
++                    p.out[(size_t)pr * KDIM + o1] = y1;
++                    const float z0 = __bfloat162float(y0) * w0, z1 = __bfloat162float(y1) * w1;
++                    v = z0 * z0 + z1 * z1;
++                  }
++                  v += __shfl_xor_sync(0xffffffffu, v, 4);
++                  v += __shfl_xor_sync(0xffffffffu, v, 8);
++                  v += __shfl_xor_sync(0xffffffffu, v, 16);
++                  if (g == 0 && col < valid) atomicAdd(p.ss + lst[col], v);
++                }
++              }
++            }
++          }
++        }
++      }
++      ts(7);
++      u += s1 - s0;
++    }
++    if (DBG == 4 && lane == 0) {
++      unsigned long long* dbg = reinterpret_cast<unsigned long long*>(p.wsp + 6 * 1024 * 1024);
++      for (int k = 0; k < 8; ++k) atomicAdd(dbg + k, tb[k]);
++      atomicAdd(dbg + 8, (unsigned long long)nblk);
++      atomicAdd(dbg + 9, 1ull);
++    }
++  }
++}
++
++template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT>
++void wg_launch(const P& p, cudaStream_t st) {
++  auto kern = wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING, CT>;
++  const size_t smem = (size_t)WCfg<NT, CW, AM, RING>::FIXED + (size_t)p.M * 8 * 4 + (size_t)32 * ((p.M + 31) / 32) * 4;
++  TORCH_CHECK(smem <= 232448, "moe_wg: smem too large for M=", p.M);
++  constexpr int TPE = (MODE == 1 ? 8192 : 4096) / (CW * 64 * MW);
++  TORCH_CHECK((long long)(32 + (p.M * 8 + NT - 1) / NT) * TPE * CW <= p.ncnt, "moe_wg: counter buffer too small");
++  const int nsm = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
++  TORCH_CHECK((long long)nsm * 2 * CW * 128 * (NT / 2) * MW <= p.nwsp, "moe_wg: workspace too small");
++  static bool set = false;
++  if (!set) {
++    C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, 232448));
++    set = true;
++  }
++  kern<<<nsm, 128 + CW * 128, smem, st>>>(p);
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++
++template <int MODE, int NT, int CW, int PK, int DBG, int AM, int MW, int SPLIT, int RING, int CT>
++std::vector<int64_t> wg_attrs_t() {
++  cudaFuncAttributes a;
++  C10_CUDA_CHECK(cudaFuncGetAttributes(&a, wg_kernel<MODE, NT, CW, PK, DBG, AM, MW, SPLIT, RING, CT>));
++  return {(int64_t)a.numRegs, (int64_t)a.localSizeBytes};
++}
++}  // namespace wg
++
++// id, NT, CW, PK, DBG, AM (0 RS wgmma, 1 SS wgmma, 2 mma.sync), MW (m16 tiles/warp, mma.sync), SPLIT (accumulators), RING,
++// CT (1: weights packed in contiguous CW*64*MW-row tiles, one bulk copy per stage)
++#define WG_CFGS(X)                      \
++  X(111, 16, 4, 1, 0, 2, 2, 1, 0, 1)
++
++void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
++            torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start, torch::Tensor wsp,
++            torch::Tensor cnt) {
++  wg::P p;
++  p.B = reinterpret_cast<const uint8_t*>(B.data_ptr());
++  p.ids = ids.data_ptr<int>();
++  p.W = reinterpret_cast<const uint8_t*>(W.data_ptr());
++  p.alpha = alpha.data_ptr<float>();
++  p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
++  p.ss = ss.data_ptr<float>();
++  p.nw = reinterpret_cast<const __nv_bfloat16*>(nw.data_ptr());
++  p.wsp = wsp.data_ptr<float>();
++  p.cnt = cnt.data_ptr<int>();
++  p.nwsp = wsp.numel();
++  p.ncnt = cnt.numel();
++  p.M = (int)ids.size(0);
++  p.local_start = (int)local_start;
++  cudaStream_t st = at::cuda::getCurrentCUDAStream();
++  TORCH_CHECK(mode == 1 || mode == 2, "moe_wg: bad mode");
++  switch ((int)cfg) {
++#define WG_LAUNCH(id, ...)                                   \
++    case id:                                                 \
++      if (mode == 1) wg::wg_launch<1, __VA_ARGS__>(p, st);   \
++      else wg::wg_launch<2, __VA_ARGS__>(p, st);             \
++      return;
++    WG_CFGS(WG_LAUNCH)
++#undef WG_LAUNCH
++    default: TORCH_CHECK(false, "moe_wg: bad cfg ", cfg);
++  }
++}
++
++void moe_xperm(torch::Tensor x, torch::Tensor y) {
++  cudaStream_t st = at::cuda::getCurrentCUDAStream();
++  wg::xperm_kernel<<<(int)x.size(0), 256, 0, st>>>(reinterpret_cast<const uint32_t*>(x.data_ptr()),
++                                                   reinterpret_cast<uint32_t*>(y.data_ptr()));
++  C10_CUDA_KERNEL_LAUNCH_CHECK();
++}
++
++std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg) {
++  switch ((int)cfg) {
++#define WG_ATTRS(id, ...)                                    \
++    case id: return mode == 1 ? wg::wg_attrs_t<1, __VA_ARGS__>() : wg::wg_attrs_t<2, __VA_ARGS__>();
++    WG_CFGS(WG_ATTRS)
++#undef WG_ATTRS
++    default: TORCH_CHECK(false, "moe_wg_attrs: bad cfg ", cfg);
++  }
++  return {};
++}
++"""
++
++WG_DECL = r"""
++void moe_wg(int64_t mode, int64_t cfg, torch::Tensor B, torch::Tensor ids, torch::Tensor W, torch::Tensor alpha,
++            torch::Tensor out, torch::Tensor ss, torch::Tensor nw, int64_t local_start, torch::Tensor wsp,
++            torch::Tensor cnt);
++void moe_xperm(torch::Tensor x, torch::Tensor y);
++std::vector<int64_t> moe_wg_attrs(int64_t mode, int64_t cfg);
++"""
++
++WG_CFGS = {111: (16, 1, 4, 2, 0)}   # id -> (NT, PK, CW, AM, RING)
++WG_CT = {111: 512}   # cfg -> contiguous tile rows (packing variant)   # cfg id -> (NT, PK); match C++ WG_CFGS
++WG_DBG = {}   # timing-only variants (wrong output by design), never validated or routed
++
++
++def _wg_max_m(nt, cw, am, ring=0):
++    xr, swn = (49152, 5) if am == 1 else {0: (98304, 6), 1: (24576, 10), 2: (32768, 9)}[ring]
++    xst = nt * 128 * (1 if am == 2 else 2)
++    fixed = swn * 18432 + xr + (cw * 2 * 8192 if am == 1 else 0) + (2 * swn + 2 * (xr // xst)) * 8 + 136 * 4
++    return max(m for m in range(1, 2049) if fixed + m * 32 + 128 * ((m + 31) // 32) <= 232448)
++
++
++def _pack_pk(wb, sf, tile=128):
++    """K-permuted NVFP4 repack (v2 _pack_codes/_pack_scales bit layout, lossless) in the bulk-copy block order
++    [N/128][K/64][8 m16][512 B codes + 64 B scales]: lane (g,t) holds one 16-K scale group per 64-K chunk."""
++    n, k2 = wb.shape
++    k = 2 * k2
++    codes = _pack_codes(wb).view(torch.uint8).view(n // 16, k // 64, 512)
++    scales = _pack_scales(sf).view(n // 16, k // 64, 64)
++    blk = torch.cat((codes, scales), dim=-1)
++    return blk.view(n // tile, tile // 16, k // 64, 576).permute(0, 2, 1, 3).contiguous()
++
++
+diff --git a/python/sglang/srt/layers/muse_spark_h1_moe.py b/python/sglang/srt/layers/muse_spark_h1_moe.py
+new file mode 100644
+index 0000000000..a709cbad93
+--- /dev/null
++++ b/python/sglang/srt/layers/muse_spark_h1_moe.py
+@@ -0,0 +1,681 @@
++"""H1: Hopper W4A16 routed-expert kernel for Muse Spark NVFP4 experts (EP, 32 local experts per GPU).
++
++Replaces the Marlin path (``MuseSpark1xFp4Experts._forward_marlin``) with a persistent stream-K kernel that dequantizes
++NVFP4 in registers (moe v9: xperm + GEMM1 with fused SwiGLU + GEMM2 with the post-norm sum of squares + finalize).
++Weights are repacked losslessly (bit permutation of the checkpoint's E2M1 codes and E4M3 block scales); activations
++stay BF16 at the same rounding points as Marlin; accumulation is FP32.
++
++Route: decided from static facts only. Per layer, a table says "ours" or "marlin". Inside an "ours" layer the launch
++plan depends only on the token count M (one launch for M <= MAX_M, balanced chunks above), so it is CUDA-graph safe.
++
++Startup gate (see ``setup_model``): build -> scale scan -> full self-test on one layer -> per-layer pack, check and
++free. Every decision is agreed across the TP group before any checkpoint tensor is freed, so stock Marlin always
++remains possible. Log lines start with ``[H1]``.
++"""
++
++import os
++import time
++import types
++
++import torch
++
++from sglang.srt.layers.muse_spark_h1_kernels import (
++    CPP_DECL,
++    CUDA_SRC,
++    WG_BODY,
++    WG_HEAD,
++    _gateup_rows,
++    _pack_pk,
++    _wg_max_m,
++    _wgmma_decls,
++    _wgmma_ss_decls,
++)
++
++H = 4096  # expert hidden size
++I = 4096  # expert intermediate size (per partition; no expert TP)
++TOP_K = 8
++N_LOCAL = 32
++N_EXPERTS = 256
++CFG = 111  # wg: NT16, K-permuted, CW4, mma.sync consumers, 512-row contiguous tiles
++CT_ROWS = 512
++POST_NORM_EPS = 1e-8  # hardcoded in moe_finalize_kernel
++MAX_M = _wg_max_m(16, 4, 2, 0)  # tokens per launch (per-CTA pair list must fit in shared memory)
++EXT_NAME = "muse_h1_moe_v9"
++PROFILE = os.environ.get("SGLANG_H1_PROFILE", "0") == "1"  # startup timing diagnostics only, never per step
++
++# self-test tolerances: ours vs an FP32 reference must be within 1.1x stock Marlin's error on the same input
++TOL_REL = 1.1
++TOL_ABS_L2 = 2e-4
++HARD_L2 = 1e-2  # kernel-track checks.py floor (output 1.5%); stricter here
++HARD_ROW = 5e-2
++
++
++def _log(msg):
++    print("[H1] " + msg, flush=True)
++
++
++# ------------------------------------------------------------------------------------------------
++# build
++# ------------------------------------------------------------------------------------------------
++def build_ext(verbose=False):
++    from torch.utils.cpp_extension import load_inline
++
++    decls = tuple(range(8, 129, 8))
++    return load_inline(
++        name=EXT_NAME,
++        cpp_sources=CPP_DECL,
++        cuda_sources=CUDA_SRC + WG_HEAD + _wgmma_decls(decls) + _wgmma_ss_decls(decls) + WG_BODY,
++        functions=["moe_finalize", "moe_wg", "moe_xperm"],
++        extra_cuda_cflags=["-O3", "-std=c++20", "-gencode=arch=compute_90a,code=sm_90a", "-lineinfo"],
++        verbose=verbose,
++    )
++
++
++class Workspace:
++    """Stream-K partials and arrival counters, shared by every layer on this GPU.
++
++    ``cnt`` must be zero at every launch boundary: the kernel's last-arriving segment resets its counter, so it stays
++    zero across launches and CUDA-graph replays. Launches are stream-ordered (one forward stream), never concurrent.
++    """
++
++    def __init__(self, device):
++        nsm = torch.cuda.get_device_properties(device).multi_processor_count
++        self.wsp = torch.empty((nsm * 2 * 4 * 128 * 64,), dtype=torch.float32, device=device)
++        self.cnt = torch.zeros((1 << 17,), dtype=torch.int32, device=device)
++
++
++class PackedLayer:
++    """One MoE layer in our layout. Plain attributes, not registered parameters or buffers."""
++
++    def __init__(self, w13, w2, a13, a2, nw, local_start):
++        self.w13 = w13  # uint8 [E, 8192*2048*9/8]: codes + scales per 512-row tile
++        self.w2 = w2  # uint8 [E, 4096*2048*9/8]
++        self.a13 = a13  # fp32 [E]: gate global scale * 256 (Marlin's collapse; the post-norm cancels gate/up ratio)
++        self.a2 = a2  # fp32 [E]: down global scale * 256
++        self.nw = nw  # bf16 [4096]: stock's effective post-expert norm weight (weight-first form)
++        self.local_start = int(local_start)
++
++
++# ------------------------------------------------------------------------------------------------
++# packing and scale scan
++# ------------------------------------------------------------------------------------------------
++def scan_scales(w, sf):
++    """Count block scales the in-register E4M3 decode can't represent exactly: negative, NaN, subnormal, or zero
++    scales over non-zero codes. Returns a 0-dim int64 GPU tensor (no host sync here)."""
++    bad = torch.zeros((), dtype=torch.int64, device=w.device)
++    for e in range(w.shape[0]):
++        b = sf[e].view(torch.uint8)
++        hard = ((b & 0x80) != 0) | ((b & 0x7F) == 0x7F) | (((b & 0x78) == 0) & ((b & 0x07) != 0))
++        zero = (b & 0x7F) == 0
++        codes = w[e].view(b.shape[0], b.shape[1], 8)
++        nz = ((codes & 0x77) != 0).any(-1)
++        bad += (hard | (zero & nz)).sum()
++    return bad
++
++
++def pack_layer(w13, sf13, w2, sf2, gs13_gate, gs2, nw, local_start):
++    """Natives (one layer, E local experts) -> PackedLayer. gs13_gate = gate column of w13's global scale."""
++    e_cnt = w13.shape[0]
++    dev = w13.device
++    p13 = torch.empty((e_cnt, 8192 * 2048 * 9 // 8), dtype=torch.uint8, device=dev)
++    p2 = torch.empty((e_cnt, 4096 * 2048 * 9 // 8), dtype=torch.uint8, device=dev)
++    for j in range(e_cnt):
++        p13[j] = _pack_pk(_gateup_rows(w13[j]), _gateup_rows(sf13[j].view(torch.uint8)), CT_ROWS).view(-1)
++        p2[j] = _pack_pk(w2[j], sf2[j].view(torch.uint8), CT_ROWS).view(-1)
++    a13 = (gs13_gate.float() * 256.0).contiguous()
++    a2 = (gs2.float() * 256.0).contiguous()
++    return PackedLayer(p13, p2, a13, a2, nw.to(torch.bfloat16).contiguous(), local_start)
++
++
++def native_views(packed):
++    """Views into the packed storage with the checkpoint's parameter shapes/dtypes (no extra bytes).
++
++    Contents are our permuted layout, not the checkpoint's: the registered names and shapes stay valid for anything
++    that inspects them, while the bytes are the repacked weights."""
++    e_cnt = packed.w13.shape[0]
++    return (
++        packed.w13[:, : 8192 * 2048].view(e_cnt, 8192, 2048),
++        packed.w2[:, : 4096 * 2048].view(e_cnt, 4096, 2048),
++        packed.w13[:, 8192 * 2048 :].view(torch.float8_e4m3fn).view(e_cnt, 8192, 256),
++        packed.w2[:, 4096 * 2048 :].view(torch.float8_e4m3fn).view(e_cnt, 4096, 256),
++    )
++
++
++# ------------------------------------------------------------------------------------------------
++# forward (timed path): route from M only
++# ------------------------------------------------------------------------------------------------
++def plan(m):
++    """(chunk tokens, number of chunks) for M tokens: static in M."""
++    if m <= MAX_M:
++        return m, 1
++    nch = -(-m // MAX_M)
++    cm = -(-m // nch)
++    return cm, -(-m // cm)
++
++
++def forward(ext, ws, layer, x, topk_ids, topk_weights):
++    """x bf16 [M, 4096] (after pre-expert norm), topk_ids [M, 8] global ids, topk_weights [M, 8] -> bf16 [M, 4096]."""
++    m = x.shape[0]
++    out = torch.empty((m, H), dtype=torch.bfloat16, device=x.device)
++    if m == 0:
++        return out
++    if not x.is_contiguous():
++        x = x.contiguous()
++    ids = topk_ids
++    if ids.dtype != torch.int32 or not ids.is_contiguous():
++        ids = ids.to(torch.int32).contiguous()
++    tw = topk_weights
++    if tw.dtype != torch.float32 or not tw.is_contiguous():
++        tw = tw.to(torch.float32).contiguous()
++    cm, _ = plan(m)
++    xp = torch.empty((cm, H), dtype=torch.bfloat16, device=x.device)
++    inter = torch.empty((cm * TOP_K, I), dtype=torch.bfloat16, device=x.device)
++    ybuf = torch.empty((cm * TOP_K, H), dtype=torch.bfloat16, device=x.device)
++    ss = torch.empty((cm * TOP_K,), dtype=torch.float32, device=x.device)
++    ls = layer.local_start
++    for c0 in range(0, m, cm):
++        n = min(m, c0 + cm) - c0
++        idc = ids[c0 : c0 + n]
++        xpc, ic, yc, sc = xp[:n], inter[: n * TOP_K], ybuf[: n * TOP_K], ss[: n * TOP_K]
++        ext.moe_xperm(x[c0 : c0 + n], xpc)
++        ext.moe_wg(1, CFG, xpc, idc, layer.w13, layer.a13, ic, sc, layer.nw, ls, ws.wsp, ws.cnt)
++        ext.moe_wg(2, CFG, ic, idc, layer.w2, layer.a2, yc, sc, layer.nw, ls, ws.wsp, ws.cnt)
++        ext.moe_finalize(yc, sc, idc, tw[c0 : c0 + n], layer.nw, out[c0 : c0 + n], ls)
++    return out
++
++
++# ------------------------------------------------------------------------------------------------
++# self-test (startup only)
++# ------------------------------------------------------------------------------------------------
++_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
++
++
++def _dq(packed, sf, gs):
++    """NVFP4 -> fp32 [N, K]; gs scalar or [N, 1] per-row global scale."""
++    p = packed.view(torch.uint8)
++    codes = torch.stack((p & 15, (p >> 4) & 15), dim=-1).flatten(-2)
++    grid = torch.tensor(_E2M1, dtype=torch.float32, device=p.device)
++    mag = grid[(codes & 7).long()]
++    vals = torch.where((codes & 8) != 0, -mag, mag)
++    k = vals.shape[-1]
++    sc = sf.float().unsqueeze(-1) * (gs if torch.is_tensor(gs) else torch.tensor(gs, device=p.device)).float().view(-1, 1, 1)
++    return (vals.view(*vals.shape[:-1], k // 16, 16) * sc).view_as(vals)
++
++
++class Natives:
++    """One layer's checkpoint tensors (local experts): the reference and the temporary Marlin bank read these."""
++
++    def __init__(self, w13, sf13, gs13, w2, sf2, gs2, nw, eps, local_start):
++        self.w13, self.sf13, self.gs13 = w13, sf13, gs13  # gs13 fp32 [E, 2] = (gate, up)
++        self.w2, self.sf2, self.gs2 = w2, sf2, gs2  # gs2 fp32 [E]
++        self.nw, self.eps, self.local_start = nw, eps, int(local_start)
++
++
++def reference(nat, x, ids, tw):
++    """The model's math in FP32 with the true per-half gate/up global scales."""
++    xf = x.float()
++    out = torch.zeros(xf.shape, dtype=torch.float32, device=x.device)
++    loc = ids.long() - nat.local_start
++    w = nat.nw.float()
++    for e in torch.unique(loc).tolist():
++        if not 0 <= e < nat.w13.shape[0]:
++            continue
++        tok, slot = (loc == e).nonzero(as_tuple=True)
++        gs = torch.cat((nat.gs13[e, 0].expand(I), nat.gs13[e, 1].expand(I))).view(-1, 1)
++        h = xf[tok] @ _dq(nat.w13[e], nat.sf13[e], gs).T
++        inter = torch.nn.functional.silu(h[:, :I]) * h[:, I:]
++        y = inter @ _dq(nat.w2[e], nat.sf2[e], nat.gs2[e]).T
++        z = y * w
++        z = z * torch.rsqrt(z.pow(2).mean(-1, keepdim=True) + nat.eps)
++        out.index_add_(0, tok, z * tw[tok, slot].float().unsqueeze(1))
++    return out
++
++
++def err(out, ref):
++    o, r = out.float(), ref.float()
++    if not torch.isfinite(o).all():
++        return float("inf"), float("inf")
++    d = o - r
++    rows_r = r.norm(dim=-1)
++    floor = (0.1 * rows_r.mean()).clamp(min=1e-12)
++    l2 = float(d.norm() / r.norm().clamp(min=1e-12))
++    return l2, float((d.norm(dim=-1) / torch.maximum(rows_r, floor)).max())
++
++
++def gen_input(m, seed, dist, local_start, device):
++    """Router-like inputs: skewed expert popularity, rotated so this GPU's 32 experts are the busiest group."""
++    gen = torch.Generator(device=device).manual_seed(seed)
++    x = torch.randn((m, H), generator=gen, device=device).to(torch.bfloat16)
++    scores = torch.rand((m, N_EXPERTS), generator=gen, device=device)
++    if dist == "skewed":
++        scores = scores + torch.rand((N_EXPERTS,), generator=gen, device=device).pow(6) * 4
++        idx = torch.randperm(H, generator=gen, device=device)[: H // 100]
++        x[:, idx] = (x[:, idx].float() * 30.0).to(torch.bfloat16)
++    elif dist == "same":
++        scores = 1e-3 * scores
++        scores[:, torch.randperm(N_LOCAL, generator=gen, device=device)[:TOP_K]] += 1.0
++    else:
++        z = torch.randn((N_EXPERTS,), generator=gen, device=device)
++        u = torch.rand((N_EXPERTS,), generator=gen, device=device).clamp(min=1e-12)
++        scores = scores + 0.03 * z / (-u.log()).sqrt()
++    routed = scores.topk(TOP_K, dim=-1)
++    ids = routed.indices
++    if dist != "same":
++        groups = torch.bincount((ids // N_LOCAL).flatten(), minlength=N_EXPERTS // N_LOCAL)
++        ids = (ids - N_LOCAL * groups.argmax()) % N_EXPERTS
++    ids = (ids + local_start) % N_EXPERTS
++    tw = (routed.values / routed.values.sum(-1, keepdim=True)).float()
++    return x, ids.to(torch.int32).contiguous(), tw.contiguous()
++
++
++def marlin_bank(nat):
++    """Temporary stock Marlin copy of one layer, built by stock SGLang code from the natives (natives untouched)."""
++    from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_nvfp4_layer_for_marlin
++
++    e_cnt = nat.w13.shape[0]
++    ns = types.SimpleNamespace(
++        quant_config=types.SimpleNamespace(group_size=16),
++        moe_runner_config=types.SimpleNamespace(is_gated=True),
++        intermediate_size_per_partition=I,
++        params_dtype=torch.bfloat16,
++        w13_weight=nat.w13,
++        w2_weight=nat.w2,
++        w13_weight_scale=nat.sf13,
++        w2_weight_scale=nat.sf2,
++        w13_weight_scale_2=nat.gs13[:, 0].contiguous(),  # stock's Marlin collapse to the gate column
++        w2_weight_scale_2=nat.gs2,
++    )
++    prepare_moe_nvfp4_layer_for_marlin(ns)
++    emap = torch.full((N_EXPERTS,), -1, dtype=torch.int32, device=nat.w13.device)
++    emap[nat.local_start : nat.local_start + e_cnt] = torch.arange(e_cnt, dtype=torch.int32, device=nat.w13.device)
++    ns._expert_map = emap
++    ns.num_local_experts = e_cnt
++    ns.global_num_experts = N_EXPERTS
++    return ns
++
++
++def marlin_forward(bank, nat, x, ids, tw):
++    """Stock's own Marlin expert path + stock's fused post-norm weighted sum (as ``_forward_marlin``)."""
++    from sglang.kernels.ops.muse_spark_v12.fused_post_expert_norm_weighted_sum_triton import (
++        fused_post_expert_norm_weighted_sum,
++    )
++    from sglang.srt.layers.muse_spark_fp4_moe import MuseSpark1xFp4Experts
++
++    y, local_ids = MuseSpark1xFp4Experts._marlin_expert_outputs(bank, x, tw, ids)
++    return fused_post_expert_norm_weighted_sum(
++        y, tw, norm_weight=nat.nw, eps=nat.eps, weight_first=True, slot_expert_ids=local_ids
++    )
++
++
++def _judge(e_ours, e_stock):
++    return (
++        e_stock[0] < HARD_L2
++        and e_ours[0] < HARD_L2
++        and e_ours[1] < HARD_ROW
++        and e_ours[0] <= TOL_REL * e_stock[0] + TOL_ABS_L2
++    )
++
++
++def self_test_full(ext, ws, layer, nat, eager_ms, graph_ms):
++    """Every M in eager_ms eagerly, every M in graph_ms under CUDA-graph capture + 3 replays on fresh inputs, each
++    against the FP32 reference and stock Marlin on the same input. Returns (ok, worst ours/stock ratio, lines)."""
++    dev = layer.w13.device
++    bank = marlin_bank(nat)
++    ok, worst, lines = True, 0.0, []
++    try:
++        for i, m in enumerate(eager_ms):
++            dist = ("normal", "skewed", "same")[i % 3]
++            x, ids, tw = gen_input(m, 1000 + m, dist, nat.local_start, dev)
++            ref = reference(nat, x, ids, tw)
++            e_s = err(marlin_forward(bank, nat, x, ids, tw), ref)
++            e_o = err(forward(ext, ws, layer, x, ids, tw), ref)
++            good = _judge(e_o, e_s)
++            worst = max(worst, e_o[0] / max(e_s[0], 1e-12))
++            ok &= good
++            lines.append(f"M{m}{dist[:2]} ours {e_o[0]:.2e}/{e_o[1]:.2e} marlin {e_s[0]:.2e}/{e_s[1]:.2e}{'' if good else ' FAIL'}")
++        for m in graph_ms:
++            sx, sids, stw = gen_input(m, 2000 + m, "normal", nat.local_start, dev)
++            forward(ext, ws, layer, sx, sids, stw)
++            torch.cuda.synchronize()
++            g = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(g):
++                gout = forward(ext, ws, layer, sx, sids, stw)
++            bad = []
++            for rep, dist in enumerate(("normal", "normal", "skewed")):
++                x, ids, tw = gen_input(m, 3000 + 7 * rep + m, dist, nat.local_start, dev)
++                sx.copy_(x)
++                sids.copy_(ids)
++                stw.copy_(tw)
++                g.replay()
++                torch.cuda.synchronize()
++                ref = reference(nat, x, ids, tw)
++                e_o = err(gout, ref)
++                e_s = err(marlin_forward(bank, nat, x, ids, tw), ref)
++                worst = max(worst, e_o[0] / max(e_s[0], 1e-12))
++                if not _judge(e_o, e_s):
++                    bad.append(f"rep{rep} {e_o[0]:.2e}/{e_s[0]:.2e}")
++            del g, gout
++            ok &= not bad
++            if bad:
++                lines.append(f"graph M{m} FAIL " + " ".join(bad))
++        lines.append(f"graph Ms {list(graph_ms)}: {'ok' if ok else 'see FAIL'}")
++        if PROFILE:
++            lines += profile(ext, ws, layer, nat, bank)
++    finally:
++        del bank
++        torch.cuda.empty_cache()
++    return ok, worst, lines
++
++
++def self_test_quick(ext, ws, layer, nat):
++    """Per-layer corruption check after packing: two shapes vs the FP32 reference (no Marlin copy)."""
++    dev = layer.w13.device
++    res = []
++    for m, dist in ((16, "normal"), (200, "same")):
++        x, ids, tw = gen_input(m, 4000 + m, dist, nat.local_start, dev)
++        res.append(err(forward(ext, ws, layer, x, ids, tw), reference(nat, x, ids, tw)))
++    good = all(e[0] < HARD_L2 and e[1] < HARD_ROW for e in res)
++    return good, max(e[0] for e in res)
++
++
++def profile(ext, ws, layer, nat, bank):
++    """Startup-only timing (SGLANG_H1_PROFILE=1): ours vs stock Marlin, eager CUDA-event time per call. Diagnostic
++    only, never used to pick a route."""
++    lines = []
++    for m in (8, 32, 128, 256, 612, 2048, 16384):
++        x, ids, tw = gen_input(m, 5000 + m, "normal", nat.local_start, layer.w13.device)
++        ts = []
++        for fn in (lambda: forward(ext, ws, layer, x, ids, tw), lambda: marlin_forward(bank, nat, x, ids, tw)):
++            fn()
++            torch.cuda.synchronize()
++            a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
++            reps = 3 if m > 1000 else 10
++            a.record()
++            for _ in range(reps):
++                fn()
++            b.record()
++            torch.cuda.synchronize()
++            ts.append(a.elapsed_time(b) * 1000.0 / reps)
++        lines.append(f"prof M{m} ours {ts[0]:.1f}us marlin {ts[1]:.1f}us ratio {ts[1] / ts[0]:.2f}x")
++    return lines
++
++
++def default_test_ms(capture_bs, draft_tokens):
++    """Eager and graph M lists: every captured decode/verify M plus representative extend sizes."""
++    caps = sorted(set(int(b) for b in capture_bs))
++    tok = int(draft_tokens or 1)
++    graph_ms = sorted(set([b for b in caps] + [b * tok for b in caps] + [MAX_M + 1]))
++    extend = [1, 7, 100, MAX_M, MAX_M + 1, 1000, 4096, 16384]
++    eager_ms = sorted(set(graph_ms + extend))
++    return eager_ms, graph_ms
++
++
++# ---- SGLang glue (setup_model and helpers) below this line; not part of the kernel-track KH1 embed ----
++import logging
++
++logger = logging.getLogger(__name__)
++
++ROUTE_MARLIN = 0
++ROUTE_OURS = 1
++_STATE = {"done": False, "ext": None, "ws": None, "routes": {}}
++_FALLBACK_CAPTURE_BS = (1, 2, 3, 4, 8, 12, 16, 24, 32)
++_FALLBACK_DRAFT_TOKENS = 8
++
++
++def _glog(msg):
++    logger.info("[H1] %s", msg)
++
++
++def keep_marlin_layers():
++    """Layer ids that keep stock Marlin (route table input; empty by default). Hook for a later partial-duplication
++    decision: static, read once at load, never derived from timing."""
++    raw = os.environ.get("SGLANG_H1_MARLIN_LAYERS", "")
++    return {int(t) for t in raw.split(",") if t.strip()}
++
++
++def _tp():
++    from sglang.srt.distributed import get_tp_group
++
++    return get_tp_group()
++
++
++def _agree(flags):
++    """Element-wise MIN of int flags over the TP group (CPU/gloo), so every rank takes the same path."""
++    t = torch.tensor([int(f) for f in flags], dtype=torch.int32)
++    g = _tp()
++    if g.world_size > 1:
++        torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN, group=g.cpu_group)
++    return [int(v) for v in t.tolist()]
++
++
++def _barrier():
++    g = _tp()
++    if g.world_size > 1:
++        torch.distributed.barrier(group=g.cpu_group)
++
++
++def _ineligible(moe):
++    """Static facts only. Returns '' when this MoE layer can run our kernel, else the reason."""
++    from sglang.srt.layers.muse_spark_layers import MuseSpark1xRMSNormWithInputScale
++
++    ex = moe.experts
++    if not getattr(ex, "use_marlin", False):
++        return "backend is not marlin"
++    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
++        return "not sm_90"
++    if getattr(ex, "expert_tp", False) or getattr(moe, "moe_tp_size", 1) != 1:
++        return "expert TP"
++    if (ex.num_local_experts, ex.global_num_experts, ex.hidden_size, ex.intermediate_size_per_partition, ex.top_k) != (
++        N_LOCAL, N_EXPERTS, H, I, TOP_K):
++        return "shape"
++    if hasattr(ex, "w13_weight") or getattr(ex, "_h1_layer", None) is not None:
++        return "already processed"
++    want = (("gate_up_proj", (N_LOCAL, 2 * I, H // 2), torch.uint8),
++            ("down_proj", (N_LOCAL, H, I // 2), torch.uint8),
++            ("gate_up_proj_weight_scale", (N_LOCAL, 2 * I, H // 16), torch.float8_e4m3fn),
++            ("down_proj_weight_scale", (N_LOCAL, H, I // 16), torch.float8_e4m3fn),
++            ("gate_up_proj_weight_scale_2", (N_LOCAL, 2), torch.float32),
++            ("down_proj_weight_scale_2", (N_LOCAL,), torch.float32))
++    for name, shape, dtype in want:
++        p = getattr(ex, name, None)
++        if p is None or tuple(p.shape) != shape or p.dtype != dtype or not p.is_cuda or not p.is_contiguous():
++            return f"param {name}"
++    norm = ex.post_expert_norm
++    if not isinstance(norm, MuseSpark1xRMSNormWithInputScale) or float(getattr(norm, "eps", -1.0)) != POST_NORM_EPS:
++        return "post-expert norm form/eps"
++    w = norm._get_effective_weight()
++    if w is None or tuple(w.shape) != (H,):
++        return "post-expert norm weight"
++    return ""
++
++
++def _natives_of(ex):
++    return Natives(
++        w13=ex.gate_up_proj.data, sf13=ex.gate_up_proj_weight_scale.data,
++        gs13=ex.gate_up_proj_weight_scale_2.data.float(), w2=ex.down_proj.data,
++        sf2=ex.down_proj_weight_scale.data, gs2=ex.down_proj_weight_scale_2.data.float(),
++        nw=ex._post_expert_norm_weight, eps=ex._post_expert_norm_eps, local_start=ex.local_expert_offset)
++
++
++def _pack_of(nat):
++    return pack_layer(nat.w13, nat.sf13, nat.w2, nat.sf2, nat.gs13[:, 0], nat.gs2, nat.nw, nat.local_start)
++
++
++def _commit(ex, layer):
++    """Point the checkpoint parameters at views of the packed storage (frees the originals; names/shapes kept)."""
++    v13, v2, s13, s2 = native_views(layer)
++    ex.gate_up_proj.data = v13
++    ex.down_proj.data = v2
++    ex.gate_up_proj_weight_scale.data = s13
++    ex.down_proj_weight_scale.data = s2
++    ex._h1_layer = layer
++
++
++def _test_ms():
++    try:
++        from sglang.srt.runtime_context import get_exec, get_spec
++
++        caps = [b for b in get_exec().graph.cuda_graph_config.decode.bs if b * 8 <= 4096]
++        tok = get_spec().speculative_num_draft_tokens or 1
++        if not caps:
++            raise ValueError("empty capture list")
++    except Exception:  # noqa: BLE001
++        caps, tok = _FALLBACK_CAPTURE_BS, _FALLBACK_DRAFT_TOKENS
++    return default_test_ms(caps, tok)
++
++
++@torch.no_grad()
++def setup_model(model):
++    """Startup gate, run from MuseSpark1xForCausalLM.post_load_weights while every checkpoint tensor still exists.
++
++    Order (every step agreed over the TP group before anything is freed, so stock Marlin stays possible):
++      1. static eligibility; 2. build (TP rank 0 first, then the others load the cached build); 3. route table
++      (SGLANG_H1_MARLIN_LAYERS) + per-layer scale scan; 4. pack the first "ours" layer and run the full self-test
++      (every captured M, CUDA graphs, vs FP32 reference and stock Marlin); 5. per layer: pack, quick check, agree,
++      then free the originals (views keep the names/shapes). Any failure leaves that layer (or all layers) on stock.
++    """
++    if _STATE["done"]:
++        return
++    _STATE["done"] = True
++    from sglang.srt.models.muse_spark import MuseSpark1xMoE
++
++    moes = [m for m in model.modules() if isinstance(m, MuseSpark1xMoE) and getattr(m, "nvfp4_checkpoint", False)]
++    if not moes or os.environ.get("SGLANG_H1_MOE", "1") == "0":
++        _glog(f"off (moe layers {len(moes)}, SGLANG_H1_MOE={os.environ.get('SGLANG_H1_MOE', '1')})")
++        return
++    t0 = time.time()
++    rank = _tp().rank_in_group
++    try:
++        reasons = {_ineligible(m) for m in moes} - {""}
++    except Exception as exc:  # noqa: BLE001
++        reasons = {f"eligibility error: {str(exc)[-300:]}"}
++    if not _agree([not reasons])[0]:
++        _glog(f"off: ineligible on some rank ({sorted(reasons) or 'other rank'}); stock Marlin everywhere")
++        return
++    # 2. build
++    ok = 1
++    try:
++        if rank == 0:
++            _STATE["ext"] = build_ext()
++    except Exception as exc:  # noqa: BLE001
++        ok = 0
++        _glog(f"build failed on rank 0: {str(exc)[-2000:]}")
++    if not _agree([ok])[0]:
++        _glog("off: build failed; stock Marlin everywhere")
++        return
++    try:
++        if rank != 0:
++            _STATE["ext"] = build_ext()
++    except Exception as exc:  # noqa: BLE001
++        ok = 0
++        _glog(f"load failed on rank {rank}: {str(exc)[-2000:]}")
++    if not _agree([ok])[0]:
++        _glog("off: extension load failed on some rank; stock Marlin everywhere")
++        return
++    t_build = time.time() - t0
++    dev = torch.device("cuda", torch.cuda.current_device())
++    for m in moes:
++        m.experts.set_post_expert_norm(m.experts.post_expert_norm)
++    # 3. route table + scale scan
++    keep = keep_marlin_layers()
++    route = [ROUTE_MARLIN if m.layer_idx in keep else ROUTE_OURS for m in moes]
++    bad = [0] * len(moes)
++    try:
++        cnt = [scan_scales(m.experts.gate_up_proj.data, m.experts.gate_up_proj_weight_scale.data)
++               + scan_scales(m.experts.down_proj.data, m.experts.down_proj_weight_scale.data) for m in moes]
++        bad = torch.stack(cnt).tolist()
++    except Exception as exc:  # noqa: BLE001
++        bad = [1] * len(moes)
++        _glog(f"scale scan failed: {str(exc)[-1000:]}")
++    route = _agree([r if b == 0 else ROUTE_MARLIN for r, b in zip(route, bad)])
++    flagged = [m.layer_idx for m, b in zip(moes, bad) if b]
++    if flagged:
++        _glog(f"rank {rank}: unsafe block scales in layers {flagged} (counts {[b for b in bad if b]}) -> Marlin")
++    if ROUTE_OURS not in route:
++        _glog("off: no layer left for ours; stock Marlin everywhere")
++        return
++    # 4. full self-test on the first ours layer (natives kept until the decision)
++    first = route.index(ROUTE_OURS)
++    _STATE["ws"] = Workspace(dev)
++    eager_ms, graph_ms = _test_ms()
++    layer0, ok, worst = None, 0, float("inf")
++    t1 = time.time()
++    try:
++        nat = _natives_of(moes[first].experts)
++        layer0 = _pack_of(nat)
++        good, worst, lines = self_test_full(_STATE["ext"], _STATE["ws"], layer0, nat, eager_ms, graph_ms)
++        ok = int(good)
++        del nat
++        for ln in lines if (rank == 0 or not good) else []:
++            _glog(f"selftest L{moes[first].layer_idx} r{rank} {ln}")
++    except Exception as exc:  # noqa: BLE001
++        _glog(f"selftest error on rank {rank}: {str(exc)[-2000:]}")
++    if not _agree([ok])[0]:
++        del layer0
++        _STATE["ws"] = None
++        torch.cuda.empty_cache()
++        _glog("off: self-test failed on some rank; stock Marlin everywhere (nothing was freed)")
++        return
++    t_test = time.time() - t1
++    # 5. per layer: pack, quick check, agree, commit (frees originals)
++    t1 = time.time()
++    qerr_max = 0.0
++    for i, m in enumerate(moes):
++        if route[i] != ROUTE_OURS:
++            continue
++        layer, qok = None, 0
++        try:
++            nat = _natives_of(m.experts)
++            layer = layer0 if i == first else _pack_of(nat)
++            qgood, qerr = self_test_quick(_STATE["ext"], _STATE["ws"], layer, nat)
++            qok = int(qgood)
++            qerr_max = max(qerr_max, qerr)
++            del nat
++            if not qgood:
++                _glog(f"quick check failed L{m.layer_idx} r{rank} L2 {qerr:.2e}")
++        except Exception as exc:  # noqa: BLE001
++            _glog(f"pack/check error L{m.layer_idx} r{rank}: {str(exc)[-1000:]}")
++        if _agree([qok])[0]:
++            _commit(m.experts, layer)
++        else:
++            route[i] = ROUTE_MARLIN
++        del layer
++        if i == first:
++            layer0 = None
++        torch.cuda.empty_cache()
++    torch.cuda.synchronize()
++    torch.cuda.empty_cache()
++    ours = [m.layer_idx for m, r in zip(moes, route) if r == ROUTE_OURS]
++    marlin = [m.layer_idx for m, r in zip(moes, route) if r != ROUTE_OURS]
++    _STATE["routes"] = {m.layer_idx: r for m, r in zip(moes, route)}
++    _glog(f"route ours {len(ours)}/{len(moes)} layers {_ranges(ours)}; marlin {_ranges(marlin) or 'none'}")
++    _glog(f"shapes: M<={MAX_M} one launch (xperm+g1+g2+finalize), M>{MAX_M} balanced chunks; experts 32 local "
++          f"(offset {moes[0].experts.local_expert_offset}), H={H} I={I} top{TOP_K}, cfg {CFG}")
++    _glog(f"selftest full PASS worst ours/marlin L2 {worst:.2f} eager Ms {eager_ms[0]}..{eager_ms[-1]} ({len(eager_ms)}) "
++          f"graph Ms {graph_ms}; quick max L2 {qerr_max:.2e}")
++    _glog(f"startup build {t_build:.1f}s selftest {t_test:.1f}s pack+check {time.time() - t1:.1f}s "
++          f"total {time.time() - t0:.1f}s; mem allocated {torch.cuda.memory_allocated() / 2**30:.1f} GiB")
++
++
++def _ranges(ids):
++    out, ids = [], sorted(ids)
++    for v in ids:
++        if out and v == out[-1][1] + 1:
++            out[-1][1] = v
++        else:
++            out.append([v, v])
++    return ",".join(f"{a}-{b}" if a != b else f"{a}" for a, b in out)
++
++
++def owns(experts):
++    return getattr(experts, "_h1_layer", None) is not None
++
++
++def experts_forward(experts, hidden_states, topk_scores, topk_ids, post_expert_norm, pre_expert_norm=None):
++    """Replaces ``_forward_marlin`` for layers routed to ours (same inputs, same output contract)."""
++    if post_expert_norm is not experts._post_expert_norm:
++        raise RuntimeError("[H1] post_expert_norm differs from the one bound at load")
++    if pre_expert_norm is not None:
++        hidden_states = pre_expert_norm(hidden_states)
++    out = forward(_STATE["ext"], _STATE["ws"], experts._h1_layer, hidden_states, topk_ids, topk_scores)
++    return out if out.dtype == hidden_states.dtype else out.to(hidden_states.dtype)
+diff --git a/python/sglang/srt/layers/quantization/muse_spark_nvfp4_moe.py b/python/sglang/srt/layers/quantization/muse_spark_nvfp4_moe.py
+index f6d450acf7..69a5c6ea7b 100644
+--- a/python/sglang/srt/layers/quantization/muse_spark_nvfp4_moe.py
++++ b/python/sglang/srt/layers/quantization/muse_spark_nvfp4_moe.py
+@@ -141,6 +141,9 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
+ 
+     def process_weights_after_loading(self, layer):
+         """Prepare the TRT-LLM layout from native HF parameters in place."""
++        if getattr(layer, "_h1_layer", None) is not None:
++            # H1 already repacked this layer in post_load_weights (layers/muse_spark_h1_moe.py).
++            return
+         backend = getattr(self, "_moe_runner_backend", None)
+         if backend is not None and backend.is_marlin():
+             return self._process_weights_for_marlin(layer)
+diff --git a/python/sglang/srt/models/muse_spark.py b/python/sglang/srt/models/muse_spark.py
+index 312b3427e0..1b90a9e828 100644
+--- a/python/sglang/srt/models/muse_spark.py
++++ b/python/sglang/srt/models/muse_spark.py
+@@ -1714,6 +1714,12 @@ class MuseSpark1xForCausalLM(nn.Module):
+                 and not self.int4_checkpoint
+             ):
+                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
++        # H1: Hopper W4A16 kernel for the NVFP4 routed experts. Packs while the checkpoint tensors still exist (before
++        # process_weights_after_loading and before the KV pool is sized); falls back to stock Marlin on any failure.
++        if self.nvfp4_checkpoint and not self.int4_checkpoint and is_cuda():
++            from sglang.srt.layers.muse_spark_h1_moe import setup_model as h1_setup_model
++
++            h1_setup_model(self)
+ 
+ 
+ # Preserve the CUDA implementation and its FlashInfer/JIT optimizations.
