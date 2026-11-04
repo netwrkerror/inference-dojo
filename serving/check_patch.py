@@ -10,7 +10,7 @@ import os
 import re
 import sys
 
-MAX_BYTES = 737_280  # 720 KB
+MAX_BYTES = 409_600  # 400 KB (GET /serving rules.max_patch_bytes, changed 2026-11-04)
 MAX_LINE = 400
 SUFFIXES = (".py", ".cu", ".cuh", ".h", ".hpp", ".c", ".cc", ".cpp", ".json")
 FORBIDDEN = ["kc-secret", "KC_RESULT", "KC_SERVING", "KC_GATE", "/kc-job",
