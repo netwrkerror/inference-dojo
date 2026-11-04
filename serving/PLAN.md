@@ -10,7 +10,7 @@ its decode/verify path. Learning comes first, score second (CLAUDE.md).
 
 **Hard rules (CLAUDE.md "Serving rules"):**
 - The diff touches only `python/sglang/`, source and JSON only. Not `srt/model_loader/`. No renames, no binaries.
-  At most 720 KB, and no added line over 400 chars. Prebuilt sgl-kernel is not rebuilt, so custom CUDA is built at
+  At most 400 KB (409,600 bytes; was 720 KB until the 2026-11-04 rules change), and no added line over 400 chars. Prebuilt sgl-kernel is not rebuilt, so custom CUDA is built at
   runtime (`torch.utils.cpp_extension.load_inline`, or SGLang's own JIT in `python/sglang/kernels/jit/`), or written in Triton.
 - Same model: 8 routed experts per token, 2,048-token sliding window, every norm, and the same registered parameter
   names and shapes (repacking after load is OK). BF16 activations and FP8 KV cache, as in stock.
@@ -25,7 +25,7 @@ Nov 4, 11:59 pm PT. HANDOFF.md (10-31 ~17Z) records that the prize amounts and s
 TASK.md, AGENTS.md, okc or the site.
 
 **Size check (measured locally):** moe v9 85 KB + attn v4 66 KB + bf16 v12 59 KB = 210 KB of source, longest line
-154 chars. The 720 KB and 400-char limits are not binding, even if all three are ported whole.
+154 chars. The 400 KB and 400-char limits are not binding, even if all three are ported whole (H1 + S0 patch: 112 KB).
 
 ## 2. Serving shapes per GPU (8xH200, TP8 attention + EP8 experts)
 From the kernel-track specs: TP8 gives 16 q-heads and 2 kv-heads per GPU, head_dim 64 (attn TASK.md:28,
@@ -195,22 +195,25 @@ diff size/line-length checks, and reading.
   stock at every rung that we can see. Keep one check spare per day to re-run after a fix. The first two runs are S0
   (stock + logging) and H1 (7b); their dates are in 6c.
 
-### 6c. Run budget and the dates of the first two runs (2026-11-01)
+### 6c. Run budget and the dates of the first two runs (2026-11-01, dates updated 2026-11-04)
 **Budget (GET /serving, read 2026-11-01):** scored runs and checks are **separate quotas**: `per_day = 1` (scored) and
 `check.per_day = 3`. A check does not use up the scored run. `okc help serve check|submit` gives no more detail.
 - **A check is not a short scored run:** one rung only (**c=16**, 1 rep, 2 conversations per slot), outputs re-scored
   on 8 conversations, 35-minute deadline. So a check can't show c=1, c=4 or c=32. Only a scored run covers every rung.
-- **Days reset at 00:00 UTC = 4 pm PT** (PST from Nov 1). Serving opens **Nov 5 at noon PT = 20:00 UTC**, so Nov 5 PT
-  holds two budget days: noon–4 pm PT (UTC Nov 5) and 4 pm PT onward (UTC Nov 6).
+- **Days reset at 00:00 UTC = 4 pm PT** (PST from Nov 1). Serving opens **Nov 10 at 9 am PT = 17:00 UTC** (moved from
+  Nov 5 noon PT; GET /serving, read 2026-11-04), so Nov 10 PT holds two budget days: 9 am–4 pm PT (UTC Nov 10) and 4 pm PT
+  onward (UTC Nov 11). No GPU access between the kernel close (Nov 4, 11:59 pm PT) and Nov 10.
+- **Window:** Nov 10 to Nov 18 (rules PDF; the API still says Nov 20 00:00 PT): about 9 budget days, so ~9 scored runs
+  and ~27 checks.
 - Queue: the top 50 on the overall kernel board go first; our per-problem ranks are ~760–830, so expect to queue behind
   them, especially on opening day.
 
 | run | when (PT) | budget day (UTC) | what | needs |
 |---|---|---|---|---|
-| S0 check | Nov 5, noon–4 pm | Nov 5 | stock + logging patch at c=16: does the patch run, do the logs come back, startup memory lines, c=16 split and cache hits | logging-only patch ready by Nov 5 noon |
-| S0 submit | same window, after the S0 check | Nov 5 | same patch, every rung: per-rung stock TTFT, split and cache hits | the user's OK to spend a scored run on a ~1.0x stock run (the slot has no other use that day) |
-| H1 check | from Nov 5 4 pm (earliest), else Nov 6 | Nov 6 | MoE v9 ours only at c=16: agreement, speed, TTFT vs 2 x S0 at c=16 | H1 patch + startup gate + self-tests |
-| H1 submit | after a passing H1 check, same budget day | Nov 6 | every rung: TTFT vs the 2x gate, which feeds 7b | the H1 check passed |
+| S0 check | Nov 10, 9 am–4 pm | Nov 10 | stock + logging patch at c=16: does the patch run, do the logs come back, startup memory lines, c=16 split and cache hits | logging-only patch ready by Nov 5 noon |
+| S0 submit | same window, after the S0 check | Nov 10 | same patch, every rung: per-rung stock TTFT, split and cache hits | the user's OK to spend a scored run on a ~1.0x stock run (the slot has no other use that day) |
+| H1 check | from Nov 10 4 pm (earliest), else Nov 11 | Nov 11 | MoE v9 ours only at c=16: agreement, speed, TTFT vs 2 x S0 at c=16 | H1 patch + startup gate + self-tests |
+| H1 submit | after a passing H1 check, same budget day | Nov 11 | every rung: TTFT vs the 2x gate, which feeds 7b | the H1 check passed |
 
 If the S0 check shows that server logs are **not** returned to us, stop: S0's measurements then come only from the
 report's numbers, and the 7b inputs (memory, split, cache hits) need another source.
@@ -411,7 +414,8 @@ rules version 2026-10-22.1), and the public `GET /api/v1/serving` endpoint (no t
 **Dates.**
 - Official Rules §3: "The Contest begins on October 22, 2026 at 11:00 AM Pacific Time ("PT") and ends on November 18,
   2026 at 11:59 PM PT".
-- `GET /serving`, quoted: "Kernel submissions close Nov 4 at 11:59 pm PT. The serving track opens Nov 5 at noon PT."
+- `GET /serving`, quoted (2026-10-31): "Kernel submissions close Nov 4 at 11:59 pm PT. The serving track opens Nov 5 at noon PT."
+  **Changed 2026-11-04:** "The serving track opens Nov 10 at 9 am PT." (`opens` = 2026-11-10T09:00:00-08:00; close unchanged).
   The serving close is given as `2026-11-20T00:00:00-08:00`. Serving scored runs: `per_day = 1`.
 - **Discrepancy:** the API's serving close (Nov 20 00:00 PT) is later than the rules' contest end (Nov 18 11:59 pm PT).
   The Official Rules say they prevail over other materials, and that "Sponsor's clock is the official clock". **Plan
@@ -511,7 +515,7 @@ the server with its own fixed arguments that would override such defaults?"*
 **Still open:**
 1. Expert memory strategy: **two full copies are out; ours only vs partial duplication is decided after S0 (stock) and H1 by the rule in 7b.**
 2. Scoring formula: **partly answered (2026-11-01), see "Agreement and score" below.** Exact weights and the agreement
-   threshold are still unpublished; confirm on Nov 5.
+   threshold are still unpublished; confirm when serving opens (Nov 10).
 3. **Ideas beyond this brief (not planned, not built):**
    - Route **small extends** (T ≤ ~256, e.g. short follow-up turns on a cached prefix) to moe v9, where it beats Marlin
      (wins at T ≤ ~256, NOTES row 2). Could cut TTFT on multi-turn loads.
