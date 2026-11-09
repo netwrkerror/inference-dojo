@@ -1,0 +1,460 @@
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index f913abe9bc..70dc4f8879 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -146,7 +146,7 @@ from sglang.srt.observability.req_time_stats import (
+ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+ from sglang.srt.sampling.sampling_mask import SamplingMaskRows
+ from sglang.srt.sampling.sampling_params import SamplingParams
+-from sglang.srt.utils import flatten_nested_list
++from sglang.srt.utils import flatten_nested_list, s0_log
+ from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
+ 
+ if TYPE_CHECKING:
+@@ -2991,6 +2991,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+                         host_hit_is_storage=req.host_hit_is_storage,
+                     )
+                     req._cache_breakdown_computed = True
++                    s0_log.note_prompt(req)
+ 
+                 req.already_computed = seq_len
+             req.is_retracted = False
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index a50c08585b..56550ed44d 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -361,6 +361,7 @@ from sglang.srt.utils import (
+     suppress_other_loggers,
+     triton_load_watch,
+ )
++from sglang.srt.utils import s0_log
+ from sglang.srt.utils.common import is_confidential_compute, is_npu
+ from sglang.srt.utils.hf_transformers_utils import (
+     get_processor,
+@@ -1134,8 +1135,10 @@ class Scheduler(
+ 
+         # Prepare KV cache pools for all workers
+         tic = time.perf_counter()
++        s0_log.mem_stage(self, "weights")
+         self.init_memory_pools()
+         self.kv_cache_allocation_time = time.perf_counter() - tic
++        s0_log.mem_stage(self, "kv_pool")
+         if self.enable_unified_memory:
+             # The first compaction move must not happen while serving with a
+             # full pool (see MultiEndedAllocator.prewarm_compaction); prewarm it
+@@ -1144,6 +1147,7 @@ class Scheduler(
+ 
+         self.init_all_attention_backends()
+         self.init_all_cuda_graphs()
++        s0_log.mem_stage(self, "graphs")
+ 
+         model_runner = self.tp_worker.model_runner
+         if model_runner.token_to_kv_pool.post_capture_active:
+@@ -1179,6 +1183,7 @@ class Scheduler(
+                 )
+             )
+             self.kv_cache_allocation_time += time.perf_counter() - tic
++        s0_log.mem_stage(self, "post_capture")
+ 
+         if get_model().is_startup_weight_load_overlap:
+             self.tp_worker.finalize_startup_weight_load()
+@@ -4653,6 +4658,7 @@ class Scheduler(
+             for req in batch.reqs:
+                 self.maybe_send_cached_prefix_chunk(req, allow_send=not load_pending)
+ 
++        s0_log.step_begin(self, batch)
+         # Run forward
+         if self.is_generation:
+             if self.enable_overlap:
+@@ -4930,6 +4936,7 @@ class Scheduler(
+                 # released like a client abort so its next chunk never runs.
+                 self._pending_chunked_abort_req = self.chunked_req
+ 
++        s0_log.step_end(self)
+         self._maybe_report_active_ranks()
+ 
+         return ret
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index 84f52dbbf9..85934cdde8 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -116,6 +116,7 @@ from sglang.srt.runtime_context import (
+ from sglang.srt.server_args import ServerArgs
+ from sglang.srt.speculative.draft_parallel import legacy_draft_attn_tp_size
+ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
++from sglang.srt.utils import s0_log
+ from sglang.srt.utils.common import (
+     cpu_has_amx_support,
+     get_available_gpu_memory,
+@@ -3187,6 +3188,7 @@ class KVCacheConfigurator:
+         configurator = create_memory_pool_configurator(self)
+         config = configurator.finalize_with_max_running_requests(config)
+         config.mem_fraction_static = get_schedule().mem_fraction_static
++        s0_log.cell_info(self, configurator, available_bytes, config)
+         return config
+ 
+     def config_from_budget(
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 27b845ed21..0d9c3c94c8 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -108,7 +108,7 @@ from sglang.srt.speculative.spec_utils import (
+     draft_pp_context,
+     draft_tp_context,
+ )
+-from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu
++from sglang.srt.utils import async_h2d, is_cuda, is_hip, is_npu, is_xpu, s0_log
+ 
+ _is_npu = is_npu()
+ 
+@@ -2810,6 +2810,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+         draft_tokens = self._draft_block_tokens_buf[:bs]
+         draft_tokens[:, 0].copy_(block_ids[:, 0])
+         draft_tokens[:, 1:].copy_(draft_next)
++        s0_log.step_mark(0)
+ 
+         # Must stay ahead of the target verify launch below.
+         grammar_tree = (
+@@ -2972,6 +2973,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+         if on_publish is not None:
+             on_publish(new_seq_lens)
+ 
++        s0_log.step_mark(1)
+         # --- 3) Materialize committed verify-input tokens into draft KV cache.
+         hidden = logits_output.hidden_states
+         if hidden is None:
+diff --git a/python/sglang/srt/utils/s0_log.py b/python/sglang/srt/utils/s0_log.py
+new file mode 100644
+index 0000000000..810faad11c
+--- /dev/null
++++ b/python/sglang/srt/utils/s0_log.py
+@@ -0,0 +1,329 @@
++"""[S0] logging-only instrumentation. No behavior change.
++
++Every line this module writes starts with "[S0]". Nothing here alters scheduling,
++kernels, memory sizing or outputs; every public function swallows its own errors.
++
++Hot path (per scheduler step, rank 0 only): three CUDA events are recorded on the
++forward stream (start, two draft/verify marks, end). Their timings are read only after
++the end event reports done (Event.query, never synchronize), so there is no host sync.
++A summary line is written at most every WINDOW_S seconds.
++"""
++
++import logging
++import time
++from collections import deque
++
++import torch
++
++logger = logging.getLogger(__name__)
++
++WINDOW_S = 10.0
++MAX_PENDING = 8192
++_NMARK = 2
++_GB = float(1 << 30)
++
++
++def _gb(x):
++    return x / _GB
++
++
++class _Step:
++    __slots__ = ("start", "marks", "end", "pf", "bs", "new", "prefix", "ctx")
++
++
++class _State:
++    def __init__(self):
++        self.rank0 = None
++        self.cur = None
++        self.pending = deque()
++        self.free = []
++        self.last_flush = time.monotonic()
++        self.dropped = 0
++        self.reset_win()
++        # prompt/cache counters (all ranks count, rank 0 prints)
++        self.c_reqs = self.c_prompt = self.c_cached = 0
++        self.c_dev = self.c_host = self.c_stor = 0
++        self.cum_reqs = self.cum_prompt = self.cum_cached = 0
++        self.prev_free_gb = None
++
++    def reset_win(self):
++        self.pf_n = self.pf_reqs = self.pf_new = self.pf_prefix = 0
++        self.pf_ms = 0.0
++        self.dc_n = self.dc_bs = self.dc_bs_max = self.dc_ctx = 0
++        self.dc_ms = self.dc_draft_ms = self.dc_verify_ms = 0.0
++
++
++_S = _State()
++
++
++def _is_rank0():
++    from sglang.srt.runtime_context import get_parallel
++
++    return get_parallel().tp_rank == 0 and get_parallel().pp_rank == 0
++
++
++def _event():
++    return _S.free.pop() if _S.free else torch.cuda.Event(enable_timing=True)
++
++
++def _stream(sched):
++    fs = getattr(sched, "forward_stream", None)
++    if getattr(sched, "enable_overlap", False) and fs is not None:
++        return fs
++    return torch.cuda.current_stream()
++
++
++def step_begin(sched, batch):
++    """Call at the top of Scheduler.run_batch."""
++    st = _S
++    try:
++        st.cur = None
++        if st.rank0 is None:
++            st.rank0 = _is_rank0()
++        if not st.rank0 or not torch.cuda.is_available():
++            return
++        s = _Step()
++        s.start = _event()
++        s.start.record(_stream(sched))
++        s.marks = [None] * _NMARK
++        # Same predicate the DFlash worker uses to pick its prefill path.
++        s.pf = bool(batch.forward_mode.is_extend() or batch.is_extend_in_batch)
++        s.bs = len(batch.reqs) if batch.reqs is not None else 0
++        if s.pf:
++            s.new = int(batch.extend_num_tokens or 0)
++            pl = getattr(batch, "prefix_lens", None)
++            s.prefix = int(sum(pl)) if pl else 0
++            s.ctx = 0
++        else:
++            s.new = s.prefix = 0
++            s.ctx = int(batch.seq_lens_sum or 0)
++        st.cur = s
++    except Exception:
++        st.cur = None
++
++
++def step_mark(i):
++    """Call from inside the DFlash decode path: 0 = draft block done, 1 = verify done."""
++    s = _S.cur
++    if s is None:
++        return
++    try:
++        ev = _event()
++        ev.record(torch.cuda.current_stream())
++        s.marks[i] = ev
++    except Exception:
++        pass
++
++
++def step_end(sched):
++    """Call just before run_batch returns."""
++    st = _S
++    s = st.cur
++    if s is None:
++        return
++    st.cur = None
++    try:
++        s.end = _event()
++        s.end.record(_stream(sched))
++        st.pending.append(s)
++        if len(st.pending) > MAX_PENDING:
++            old = st.pending.popleft()
++            st.dropped += 1
++            _recycle(old)
++        _poll()
++    except Exception:
++        pass
++
++
++def _recycle(s):
++    for ev in (s.start, s.end, *s.marks):
++        if ev is not None:
++            _S.free.append(ev)
++
++
++def _poll():
++    st = _S
++    while st.pending and st.pending[0].end.query():
++        s = st.pending.popleft()
++        total = s.start.elapsed_time(s.end)
++        m0, m1 = s.marks
++        if s.pf:
++            st.pf_n += 1
++            st.pf_reqs += s.bs
++            st.pf_new += s.new
++            st.pf_prefix += s.prefix
++            st.pf_ms += total
++        else:
++            st.dc_n += 1
++            st.dc_bs += s.bs
++            st.dc_bs_max = max(st.dc_bs_max, s.bs)
++            st.dc_ctx += s.ctx
++            st.dc_ms += total
++            if m0 is not None and m1 is not None:
++                verify = m0.elapsed_time(m1)
++                st.dc_verify_ms += verify
++                st.dc_draft_ms += total - verify
++        _recycle(s)
++    now = time.monotonic()
++    if now - st.last_flush >= WINDOW_S:
++        _flush(now)
++
++
++def _flush(now):
++    st = _S
++    win = now - st.last_flush
++    st.last_flush = now
++    logger.info(
++        "[S0] split win_s=%.1f pf_n=%d pf_reqs=%d pf_new_tok=%d pf_prefix_tok=%d pf_ms=%.1f "
++        "dc_n=%d dc_bs_sum=%d dc_bs_max=%d dc_ctx_tok=%d dc_ms=%.1f dc_draft_ms=%.1f "
++        "dc_verify_ms=%.1f pend=%d drop=%d",
++        win, st.pf_n, st.pf_reqs, st.pf_new, st.pf_prefix, st.pf_ms,
++        st.dc_n, st.dc_bs, st.dc_bs_max, st.dc_ctx, st.dc_ms, st.dc_draft_ms,
++        st.dc_verify_ms, len(st.pending), st.dropped,
++    )  # fmt: skip
++    st.reset_win()
++    if st.c_reqs:
++        st.cum_reqs += st.c_reqs
++        st.cum_prompt += st.c_prompt
++        st.cum_cached += st.c_cached
++        logger.info(
++            "[S0] cache win_s=%.1f reqs=%d prompt_tok=%d cached_tok=%d dev=%d host=%d stor=%d "
++            "cum_reqs=%d cum_prompt_tok=%d cum_cached_tok=%d",
++            win, st.c_reqs, st.c_prompt, st.c_cached, st.c_dev, st.c_host, st.c_stor,
++            st.cum_reqs, st.cum_prompt, st.cum_cached,
++        )  # fmt: skip
++        st.c_reqs = st.c_prompt = st.c_cached = 0
++        st.c_dev = st.c_host = st.c_stor = 0
++
++
++def note_prompt(req):
++    """Call once per request, on its first extend chunk (cached breakdown just computed)."""
++    st = _S
++    try:
++        st.c_reqs += 1
++        st.c_prompt += len(req.origin_input_ids)
++        st.c_cached += int(req.cached_tokens)
++        st.c_dev += int(req.cached_tokens_device)
++        st.c_host += int(req.cached_tokens_host)
++        st.c_stor += int(req.cached_tokens_storage)
++    except Exception:
++        pass
++
++
++# ---------------------------------------------------------------- startup memory
++
++
++def _rank_ok():
++    from sglang.srt.runtime_context import get_parallel
++
++    p = get_parallel()
++    return p.pp_rank == 0 and p.tp_rank in (0, p.tp_size - 1), p.tp_rank
++
++
++def _param_ptrs_and_gb(model, skip=None):
++    seen, total = set(), 0
++    tensors = list(model.parameters()) + list(model.buffers())
++    for t in tensors:
++        ptr = t.untyped_storage().data_ptr()
++        if ptr in seen or (skip is not None and ptr in skip):
++            continue
++        seen.add(ptr)
++        total += t.untyped_storage().nbytes()
++    return seen, _gb(total)
++
++
++def _pool_bytes(pool):
++    if pool is None:
++        return 0
++    if getattr(pool, "post_capture_active", False):
++        return int(pool.post_capture_backed_bytes)
++    kv = pool.get_kv_size_bytes()
++    return int(sum(kv) if isinstance(kv, tuple) else kv)
++
++
++def mem_stage(sched, name):
++    """Startup: GPU memory at a stage plus whatever is known by then. Rank 0 and last TP rank."""
++    try:
++        ok, rank = _rank_ok()
++        if not ok:
++            return
++        dev = torch.cuda.current_device()
++        free, total = torch.cuda.mem_get_info(dev)
++        free_gb, total_gb = _gb(free), _gb(total)
++        prev = _S.prev_free_gb
++        _S.prev_free_gb = free_gb
++        extra = ""
++        mr = sched.tp_worker.model_runner
++        drafts = sched.draft_worker._draft_model_runners() if sched.draft_worker else ()
++        if name == "weights":
++            ptrs, tgt = _param_ptrs_and_gb(mr.model)
++            dr = []
++            for r in drafts:
++                _, g = _param_ptrs_and_gb(r.model, skip=ptrs)
++                dr.append("%.3f" % g)
++            extra = " target_param_gb=%.3f draft_param_gb=%s" % (tgt, "+".join(dr) or "0")
++        elif name in ("kv_pool", "post_capture"):
++            extra = _pool_summary(mr, drafts)
++        logger.info(
++            "[S0] mem stage=%s rank=%d free_gb=%.2f total_gb=%.2f d_free_gb=%s "
++            "alloc_gb=%.2f reserved_gb=%.2f%s",
++            name, rank, free_gb, total_gb,
++            "na" if prev is None else "%.2f" % (free_gb - prev),
++            _gb(torch.cuda.memory_allocated(dev)), _gb(torch.cuda.memory_reserved(dev)), extra,
++        )  # fmt: skip
++    except Exception as e:
++        logger.info("[S0] mem stage=%s error=%r", name, e)
++
++
++def _pool_summary(mr, drafts):
++    from sglang.srt.runtime_context import get_schedule
++
++    sch = get_schedule()
++    pool = mr.token_to_kv_pool
++    full = getattr(mr, "full_max_total_num_tokens", None)
++    swa = getattr(mr, "swa_max_total_num_tokens", None)
++    s = " max_total_tokens=%s full_tokens=%s swa_tokens=%s" % (
++        mr.max_total_num_tokens, full, swa,
++    )  # fmt: skip
++    s += " swa_ratio_cfg=%s swa_ratio_explicit=%s" % (
++        getattr(sch, "swa_full_tokens_ratio", None),
++        getattr(sch, "_swa_full_tokens_ratio_explicitly_set", None),
++    )
++    if full and swa:
++        s += " swa_ratio_eff=%.4f" % (swa / full)
++    tb = _pool_bytes(pool)
++    s += " pool=%s target_kv_gb=%.2f" % (type(pool).__name__, _gb(tb))
++    if mr.max_total_num_tokens:
++        s += " target_kv_B_per_tok=%.0f" % (tb / mr.max_total_num_tokens)
++    for r in drafts:
++        dp = r.token_to_kv_pool
++        if dp is pool:
++            s += " draft_pool=shared_with_target"
++            continue
++        db = _pool_bytes(dp)
++        n = getattr(dp, "size", None) or mr.max_total_num_tokens
++        s += " draft_pool=%s draft_kv_gb=%.2f draft_kv_B_per_tok=%.0f" % (
++            type(dp).__name__, _gb(db), db / n if n else 0,
++        )  # fmt: skip
++    return s
++
++
++def cell_info(kvc, configurator, available_bytes, config):
++    """Startup: the pool sizer's own per-token cell (target + draft), logged once on rank 0."""
++    try:
++        ok, rank = _rank_ok()
++        if not ok or rank != 0 or getattr(kvc, "is_draft_worker", False):
++            return
++        g = lambda n: getattr(configurator, n, None)  # noqa: E731
++        logger.info(
++            "[S0] cell sizer=%s avail_gb=%.2f cell_B=%s full_per_tok_per_layer_B=%s "
++            "swa_per_tok_per_layer_B=%s full_layers=%s swa_layers=%s draft_cell_B=%s "
++            "fused_full_entry_B=%s swa_ratio=%s max_total_tokens=%s full_tokens=%s swa_tokens=%s",
++            type(configurator).__name__, _gb(available_bytes), g("_cell_size"),
++            g("_full_per_token"), g("_swa_per_token"), g("_full_layers_num"),
++            g("_swa_layers_num"), g("_draft_cell_size"), g("_fused_full_entry"),
++            g("_swa_full_tokens_ratio"), config.max_total_num_tokens,
++            config.full_max_total_num_tokens, config.swa_max_total_num_tokens,
++        )  # fmt: skip
++    except Exception as e:
++        logger.info("[S0] cell error=%r", e)
