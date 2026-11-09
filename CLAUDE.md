@@ -10,7 +10,7 @@ Never trade understanding for score. Before writing any change, explain it first
 ## Timeline (Pacific Time)
 - **Kernel track:** now → **Nov 4, 11:59 pm PT**. No prizes, but the **top 50 on the overall kernel
   leaderboard get priority for serving nodes**.
-- **Serving track:** **Nov 5 → Nov 19**. All prize money is here.
+- **Serving track:** **Nov 12, 9 am PT → Nov 19, 11:59 pm PT** (moved twice by the organizers). Target Nov 18. All prize money is here.
 - Daily limits reset at **00:00 UTC** (= 5 pm PT during PDT, 4 pm PT after Nov 1).
 
 ## Daily budgets (check `okc problems` for current numbers)
@@ -19,12 +19,13 @@ Never trade understanding for score. Before writing any change, explain it first
   written-down hypothesis from NOTES.md. Never spend a serving check on an untested idea that a kernel check could validate.
 
 ## Environment
-- Runs in the `lmsysorg/sglang:dev-muse-spark-open` image. Usable: PyTorch, Triton, FlashInfer, DeepGEMM,
+- Kernel track ran in the `lmsysorg/sglang:dev-muse-spark-open` image; **serving runs in `lmsysorg/sglang:v0.5.23`**. Usable: PyTorch, Triton, FlashInfer, DeepGEMM,
   TileLang, CuTe DSL, CUTLASS. **Nothing else, no network.** Don't import anything not in the image.
 - Kernel problems: 1× H200 SXM (Hopper, sm_90). Serving: 8× H200 node.
 - My Mac has no NVIDIA GPU. All GPU runs go through the `okc` CLI to the judge. Locally: edit, lint, reason.
-- SGLang reference source lives in `ref/sglang` (gitignored), checked out at commit **a55ab7d5**,
-  the exact source the judge uses. Read the real baseline there; don't guess from memory.
+- SGLang reference source: `ref/sglang-v0523` (gitignored) at **297e54fd** (v0.5.23), the serving base since 2026-11-09.
+  `ref/sglang` stays at **a55ab7d5** (the kernel-track source and the old serving base) for history.
+  Read the real serving baseline in `ref/sglang-v0523`; don't guess from memory.
 
 ## Repo layout
 ```
@@ -36,7 +37,8 @@ inference-dojo/
       baseline.py        SGLang's kernel: what we're timed against (never edit)
       submission_vN.py   frozen copy of every version submitted for a score
   serving/           SGLang patches for the serving track (diffs + notes)
-  ref/sglang/        SGLang @ a55ab7d5 (gitignored, read-only reference)
+  ref/sglang-v0523/  SGLang @ 297e54fd, v0.5.23: the serving base (gitignored, read-only reference)
+  ref/sglang/        SGLang @ a55ab7d5: kernel track / old serving base (gitignored, read-only reference)
 ```
 
 ## Problems (kernel track)
@@ -61,8 +63,11 @@ inference-dojo/
   block-skipping, or skipping values by attention weight.
 
 ## Serving rules (hard constraints)
-- Patch SGLang at commit a55ab7d5; submit a diff touching **only `python/sglang/`**, only source files and JSON configs.
-- Not allowed: touching `python/sglang/srt/model_loader/`, renaming files, binary changes. Max 720 KB, no added line > 400 chars.
+- Patch SGLang at commit **297e54fd** (v0.5.23; it was a55ab7d5 until 2026-11-09); submit a diff touching **only `python/sglang/`**, only source files and JSON configs.
+- Not allowed: touching `python/sglang/srt/model_loader/`, renaming files, binary changes. Max 400 KB, no added line > 400 chars.
+- Write the patch like an SGLang PR maintainers could accept: their judgment of mergeability is a factor in picking winners.
+  No special-casing the workload or its load levels, nothing that breaks other models/GPUs, nothing too sprawling to review.
+  The serving leaderboard is private until the track ends.
   Prebuilt sgl-kernel binaries are not rebuilt.
 - Same model: 8 routed experts/token, 2,048-token sliding window, every norm, same registered parameter names and shapes
   (repacking after load is OK). BF16 activations and FP8 KV cache as in stock.
@@ -122,7 +127,7 @@ Kernels
 - `okc withdraw <job>`: take a run off its board
 - Add `--no-wait` to return immediately, `--json` for machine-readable output.
 
-Serving (from Nov 5)
+Serving (from Nov 12)
 - `okc serve init [dir]`: fetch the pinned SGLang + patch rules
 - `okc serve diff [dir]`: write the patch to patch.diff
 - `okc serve check <patch.diff>`: one short rung, unscored (3/day)
