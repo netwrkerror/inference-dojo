@@ -1,5 +1,12 @@
 # Serving-track port plan (draft 2026-10-31, read-only analysis, no judge runs)
 
+**Base change (2026-11-09):** the organizers moved the serving base from SGLang **a55ab7d5** to **297e54fd** (v0.5.23,
+image `lmsysorg/sglang:v0.5.23`; `ref/sglang-v0523`). Sections 2, 3(a), 4, 6b and 7a below are re-pointed to 297e54fd
+(marked **[297e54fd]**); older a55ab7d5 line numbers are kept only where marked. The full map with citations is
+`serving/V0523.md`. Short version: the Muse files moved to `srt/layers/muse_spark/`, but the Hopper (Marlin) path is the
+same code. Finalize + all-reduce fusion is Blackwell-only. Prefill runs under breakable CUDA graphs. The fa4 drafter
+keeps a BF16 KV, which shrinks the KV estimate.
+
 Status: **plan only.** No code is written and no serve check has been spent.
 Line numbers refer to `ref/sglang` at a55ab7d5 under `python/sglang/srt/` unless a path says otherwise.
 "Measured" = a judge job ID. "Estimated" = my arithmetic, not yet validated.
@@ -31,7 +38,14 @@ TASK.md, AGENTS.md, okc or the site.
 From the kernel-track specs: TP8 gives 16 q-heads and 2 kv-heads per GPU, head_dim 64 (attn TASK.md:28,
 submission_v4 `_route`). The GPU holds 32 of the 256 experts under EP8, and **every token arrives at every GPU**
 (moe TASK.md:29). That matches the code: attention is TP, and MoE output is all-reduced in `_reduce_and_unpool`
-(models/muse_spark.py:750-760). There are 62 layers: 46 sliding and 16 full (attn TASK.md weights). 60 of them are MoE.
+(**[297e54fd]** `models/muse_spark.py:715-739`, all-reduce at :722-724; was :750-760). There are 62 layers: 46 sliding and
+16 full (attn TASK.md weights). 60 of them are MoE.
+
+**[297e54fd]** Block size = `--speculative-num-draft-tokens 8` (judge launch args; `speculative/dflash_worker_v2.py:507-524`),
+so every row below holds. The spec decode capture list for `--cuda-graph-max-bs-decode 32` is bs 1-8, 10, 12, ..., 32
+(`generate_decode_cuda_graph_batch_sizes`; 20 sizes), so verify M = 8 x bs <= 256. **New:** prefill/extend runs under
+**breakable CUDA graphs** at 74 token buckets 4..16384 (`model_executor/cuda_graph_config.py:120-123`; Muse is on the
+multimodal BCG allowlist, `configs/model_config.py:2501-2511`; buckets from `arg_groups/memory_hook.py:233-236`).
 
 **DFlash changes which shapes matter.** With DFlash on, every target step is a TARGET_VERIFY over each request's
 draft block (8 tokens per the kernel-track TASK.md "default recipe". `dflash_worker_v2.py:491-506` picks the block
@@ -45,16 +59,52 @@ The target model then (almost) never runs a 1-token decode.
 | 16 | 128 | 128 | B16, q_len 8 | moe bs128, attn verify 16 (measured) |
 | 32 | 256 | 256 | B32, q_len 8 | moe bs256, attn verify 32 (measured) |
 
-- Batches pad up to a captured CUDA-graph size (`runner/decode_cuda_graph_runner.py:332-343`,
-  `base_cuda_graph_runner.py:73-93`), so a run can also see M = 8 x {2,3,12,24,...}. moe cfg 111 serves any
+- Batches pad up to a captured CUDA-graph size (a55ab7d5: `runner/decode_cuda_graph_runner.py:332-343`,
+  `base_cuda_graph_runner.py:73-93`; **[297e54fd]** bucket lookup `runner/base_cuda_graph_runner.py:171-179`), so a run can
+  also see M = 8 x {2,3,12,24,...}. moe cfg 111 serves any
   M ≤ CFG_MAX_M (~612), so every verify M fits. Attention routes bucket B<8 / <24 / else (`_route`).
 - Prefill and extend (TTFT) stay on stock: Marlin MoE + FA3. MoE v5/v9 lost 0.51–0.64x to Marlin at T=753/3012/16384
-  (check a1bc8e7d792748cf).
+  (check a1bc8e7d792748cf). (Under H1 ours-only, extend MoE runs our kernel **inside the prefill BCG graphs**, see 3(a).)
 - **Split-KV (row 4) is a 1-token-decode kernel.** Under DFlash it would only run if some path does L=1 target
   decode. Shape logging in H1 will show whether that happens. Until then it ranks last (see section 7).
 
 ## 3. Where each kernel plugs in
 ### (a) MoE experts, decode/verify (moe v9, 1.504x measured, 7495a68cfd584f37)
+**[297e54fd] re-point (paths under `srt/`; details and citations in `serving/V0523.md` sections 1-3):**
+- **Stock path, the same code, moved:**
+  1. `MuseSpark1xFp4Experts` (`layers/muse_spark/muse_spark_fp4_moe.py:80`). Explicit `marlin` gives `use_marlin` (:133).
+  2. `forward` (:634) → `_forward_marlin` (:648, :520).
+  3. `_marlin_expert_outputs` (:380-518): align, Marlin GEMM1, silu_and_mul, GEMM2. The `[M,8,4096]` output is
+     undefined at inactive slots.
+  4. `fused_post_expert_norm_weighted_sum(..., slot_expert_ids=local_ids)` (:547-554) gives the `[M,4096]` BF16 local partial.
+  5. `_reduce_and_unpool` all-reduce (`models/muse_spark.py:722-724`), then the unpooler.
+
+  Router/routing run on the side stream, joined before the experts (`models/muse_spark.py:829-840`; join at :839-840).
+- **Finalize + all-reduce is NOT fused on H200.** `FinalizePushWorkspace` needs compute capability major 10
+  (`models/muse_spark.py:1109-1122`), so `ar_workspace` is None. v9's finalize contract (post-norm per pair, weighted
+  sum over local slots, BF16 partial; the all-reduce stays stock) is unchanged. **v9 fits as is.**
+- **Hooks:**
+
+  | hook | location at 297e54fd |
+  |---|---|
+  | pack | end of `MuseSparkTextForCausalLM.post_load_weights` (`models/muse_spark.py:1619-1637`; class renamed from `MuseSpark1xForCausalLM`) |
+  | forward | top of `MuseSpark1xFp4Experts.forward`, before :648 |
+  | skip repack | top of `MuseSparkNvFp4FusedMoEMethod.process_weights_after_loading` (`layers/muse_spark/muse_spark_nvfp4_moe.py:141-145`) |
+  | new modules | the `layers/muse_spark/` package |
+  | draft worker | needs no skip: the drafter is `models/dflash.py` |
+
+  Import fixes are listed in V0523 section 3. Upstream-style alternative: a Hopper branch inside
+  `process_weights_after_loading` (V0523 section 9).
+- **Weights:** natives are byte-identical to a55ab7d5 (`muse_spark_nvfp4_moe.py:87-114`): gate_up uint8 [32,8192,2048],
+  e4m3 scales [32,8192,256], scale_2 fp32 [32,2]. Order: `ModelOptModelLoader` → `DefaultModelLoader.load_model`
+  (`model_loader/loader.py:3827-3832`, :996-1026), then `load_weights` ending in `post_load_weights`
+  (`models/muse_spark.py:1616`), then `postprocess_weights` → the Marlin repack (`loader.py:1080-1089`). **The pack-before-repack
+  order still holds.** Overlap load mode is off (default `serial`, `arg_groups/fields/model.py:283-291`).
+- **New: prefill BCG.** Extend batches run inside breakable CUDA graphs at buckets up to 16384 tokens (section 2). Under
+  ours-only, our extend MoE is captured at every bucket. Its routes depend on M only (graph-safe by design), but KH1/KH2
+  never graph-tested extend buckets, so add a few to the startup self-test.
+
+*a55ab7d5 text below (kept for history; line numbers are a55ab7d5):*
 - **Stock path on H200:** `_resolve_moe_runner_backend` picks MARLIN for sm80–sm9x (layers/muse_spark_fp4_moe.py:55-61).
   `MuseSpark1xFp4Experts.forward` → `_forward_marlin` (:697, :576) → `_marlin_expert_outputs` (:451-574: align,
   Marlin GEMM1, silu_and_mul, Marlin GEMM2) → `fused_post_expert_norm_weighted_sum` (:603-611).
@@ -126,6 +176,29 @@ code is not submitted or PR'd.
   In-layer saving ~0.5–1.5 µs per call (decode check 744623c9b04d4957 notes). Low priority.
 
 ## 4. Startup-compile gate (serving row 10)
+**[297e54fd] re-point:**
+- **H1 setup location:** H1's build + pack + self-test run inside `post_load_weights` (`models/muse_spark.py:1619-1637`).
+  That is before `postprocess_weights`, the KV pool and graph capture.
+- **Model-level transforms:** the generic hook is now `ModelRunner.maybe_apply_post_load_model_transforms`
+  (`model_executor/model_runner.py:826`). `initialize()` calls it at :732, after `load_model()` at :715.
+  `install_megakernel` at :735-741 is the "after every post-load change, before KV sizing" point; it is off without
+  `--enable-nvidia-megakernel`.
+- **Startup order** (`managers/scheduler.py:1128-1181`):
+  1. target weights (:1130), then the draft worker (:1133);
+  2. KV pools (:1136-1138);
+  3. attention backends (:1144);
+  4. CUDA graphs (:1145): decode/verify up to bs 32, **prefill BCG at 74 buckets up to 16384 tokens**, and the fa4
+     drafter's graphs;
+  5. post-capture KV resize (:1172-1181).
+- **New startup costs:**
+  - the fa4 drafter's CuTe-DSL JIT (`layers/attention/flashattention_backend.py:290-306`);
+  - BCG capture of every prefill bucket. Under H1 ours-only, that capture also runs our kernel at each bucket.
+- **Deadline:** a check now has a **40-minute** deadline (was 35). Stock startup wall time at 297e54fd is unmeasured; S0
+  must log it.
+- **CUDA-graph capture code:** `runner/decode_cuda_graph_runner.py` `capture()` (:1249) → `capture_one_shape` (:1368);
+  prefill `runner/prefill_cuda_graph_runner.py` `capture()` (:1683) → `capture_one_shape` (:1744).
+
+*a55ab7d5 text below (line numbers are a55ab7d5):*
 - **Where:** pack weights in `post_load_weights` (models/muse_spark.py:1698). Build + self-test after the loader
   finishes: add a model hook call in `ModelRunner.maybe_apply_post_load_model_transforms`
   (model_executor/model_runner.py:777). That runs after `load_model()` (:673) and before the KV pool and graph capture.
@@ -195,26 +268,28 @@ diff size/line-length checks, and reading.
   stock at every rung that we can see. Keep one check spare per day to re-run after a fix. The first two runs are S0
   (stock + logging) and H1 (7b); their dates are in 6c.
 
-### 6c. Run budget and the dates of the first two runs (2026-11-01, dates updated 2026-11-04)
+### 6c. Run budget and the dates of the first two runs (2026-11-01, dates updated 2026-11-09)
 **Budget (GET /serving, read 2026-11-01):** scored runs and checks are **separate quotas**: `per_day = 1` (scored) and
 `check.per_day = 3`. A check does not use up the scored run. `okc help serve check|submit` gives no more detail.
 - **A check is not a short scored run:** one rung only (**c=16**, 1 rep, 2 conversations per slot), outputs re-scored
-  on 8 conversations, 35-minute deadline. So a check can't show c=1, c=4 or c=32. Only a scored run covers every rung.
-- **Days reset at 00:00 UTC = 4 pm PT** (PST from Nov 1). Serving opens **Nov 10 at 9 am PT = 17:00 UTC** (moved from
-  Nov 5 noon PT; GET /serving, read 2026-11-04), so Nov 10 PT holds two budget days: 9 am–4 pm PT (UTC Nov 10) and 4 pm PT
-  onward (UTC Nov 11). No GPU access between the kernel close (Nov 4, 11:59 pm PT) and Nov 10.
-- **Window:** opens Nov 10, 9 am PT; **closes Nov 19, 11:59 pm PT** (organizers' announcement, 2026-11-04). **Target: Nov 18**
-  (user, 2026-11-04), with Nov 19 as buffer. About 9 budget days to the target, so ~9 scored runs and ~27 checks.
+  on 8 conversations, **40-minute deadline** (was 35; updated 2026-11-09). So a check can't show c=1, c=4 or c=32. Only a
+  scored run covers every rung.
+- **Days reset at 00:00 UTC = 4 pm PT** (PST from Nov 1). Serving opens **Thu Nov 12 at 9 am PT = 17:00 UTC** (moved from
+  Nov 10; coordinator, 2026-11-09). So Nov 12 PT holds two budget days: **day 1 = 9 am–4 pm PT (UTC Nov 12)** and
+  **day 2 = from 4 pm PT (UTC Nov 13)**. No GPU access before Nov 12, 9 am PT.
+- **Window:** opens Nov 12, 9 am PT; **closes Nov 19, 11:59 pm PT**. **Target: Nov 18** (user), with Nov 19 as buffer. UTC
+  budget days Nov 12–Nov 19 reach the target (8 days), so ~8 scored runs and ~24 checks.
+- **Base:** SGLang 297e54fd (v0.5.23), not a55ab7d5 (see the top of this file and `serving/V0523.md`).
 - **A scored run uses a whole 8xH200 node for up to 90 minutes** (site rules), so it can wait for a free node.
 - Queue: the top 50 on the overall kernel board go first; our per-problem ranks are ~760–830, so expect to queue behind
   them, especially on opening day.
 
 | run | when (PT) | budget day (UTC) | what | needs |
 |---|---|---|---|---|
-| S0 check | Nov 10, 9 am–4 pm | Nov 10 | stock + logging patch at c=16: does the patch run, do the logs come back, startup memory lines, c=16 split and cache hits | logging-only patch ready by Nov 5 noon |
-| S0 submit | same window, after the S0 check | Nov 10 | same patch, every rung: per-rung stock TTFT, split and cache hits | the user's OK to spend a scored run on a ~1.0x stock run (the slot has no other use that day) |
-| H1 check | from Nov 10 4 pm (earliest), else Nov 11 | Nov 11 | MoE v9 ours only at c=16: agreement, speed, TTFT vs 2 x S0 at c=16 | H1 patch + startup gate + self-tests |
-| H1 submit | after a passing H1 check, same budget day | Nov 11 | every rung: TTFT vs the 2x gate, which feeds 7b | the H1 check passed |
+| S0 check | Thu Nov 12, 9 am–4 pm (morning) | Nov 12 (day 1) | stock + logging patch (ported to 297e54fd) at c=16: does the patch run, do the logs come back, startup memory lines + startup wall time vs the 40-min deadline, c=16 split and cache hits | S0 patch ported to 297e54fd |
+| S0 submit | same window, after the S0 check (Nov 12 morning) | Nov 12 (day 1) | same patch, every rung: per-rung stock TTFT, split and cache hits | the user's OK to spend a scored run on a ~1.0x stock run (the slot has no other use that day) |
+| H1 check | Nov 12 from 4 pm PT | Nov 13 (day 2) | MoE v9 ours only at c=16: agreement, speed, TTFT vs 2 x S0 at c=16 | H1 patch ported to 297e54fd + startup gate + self-tests (incl. prefill BCG buckets) |
+| H1 submit | after a passing H1 check, same budget day | Nov 13 (day 2) | every rung: TTFT vs the 2x gate, which feeds 7b | the H1 check passed |
 
 If the S0 check shows that server logs are **not** returned to us, stop: S0's measurements then come only from the
 report's numbers, and the 7b inputs (memory, split, cache hits) need another source.
@@ -252,6 +327,23 @@ see "Serving rules update" below). Only if H1 shows a real speedup. No behaviour
 - **Weighted by the API's reps** (3, 3, 3, 1 for c = 1, 4, 16, 32): H1 11.8% (×1.134), H2 2.2% (×1.022), both ×1.163.
 
 The real scoring formula is unknown.
+
+**[297e54fd] Do the estimates still hold? Yes, to first order (V0523 section 5).** On H200 the v0.5.23 stock layer is
+the same code as the a55ab7d5 path that decode_layer's `baseline_ns` measured:
+- the router is fp32 `F.linear` at M <= 8, BF16 split2 above; the CuTe GEMV is SM100-only;
+- the fused routing and norm JIT kernels are unchanged (0-2 lines differ);
+- the Marlin W4A16 EP kernel is the same (the new sorted/inactive-prefix fast path is non-EP only);
+- finalize then a separate all-reduce (the fusion is Blackwell-only);
+- `gemm_ag` for the unpooler at M <= 8;
+- FA3 for the target.
+
+So v0.5.23 did **not** speed up the Hopper verify layer, and the table above stands.
+
+**MoE is still the largest item:** the H1 saving is 9-10% of the layer at c=16/32, versus 1-3% for H2.
+
+What can move the numbers, and S0 must measure:
+- library versions in the v0.5.23 image (torch/cuBLAS, FA3 in sgl-kernel, nvcc for `load_inline`);
+- the fa4 drafter's cost (CuTe DSL with BF16 KV), which changes phi in H1's discount 1.
 
 **These are layer-level ceilings, not serving gains.** A serving step also has 2 all-reduces per layer, the LM head, the
 DFlash drafter and the scheduler, none of which speeds up. And "ours only" (7b) makes the prefill MoE slower (0.51–0.64x
@@ -305,6 +397,45 @@ by fusing stock's QK-norm / cache store / norm-gate launches.
 7. **Patch-size limit:** not binding (210 KB of source today, longest line 154 chars).
 
 ## 7a. Memory budget per GPU (measured inputs, computed)
+### [297e54fd] re-point (2026-11-09; supersedes the numbers below where they differ)
+Paths under `ref/sglang-v0523/python/sglang/srt/`. Citations are in `serving/V0523.md` section 4.
+
+**[src] inputs that changed or were confirmed:**
+- **Post-capture KV sizing is still set by Muse** (`arg_groups/muse_spark_hook.py:19-25`, with graph dedup, borrow and
+  precarve).
+- **Headroom = `pre_model_load_memory x (1 - 0.85)`** (`model_executor/model_runner_components/kv_pool_runtime.py:75-77`).
+  No extra reserve applies (decode max_bs 32 = max_running_requests 32, :78-92). The 1536 + 1024 MiB rule is used only
+  without an explicit `--mem-fraction-static` (`arg_groups/memory_hook.py:281-296`).
+- **Pool** = free after capture - headroom - mm reserve (100 MB with `--mm-feature-transport cpu`) (`kv_pool_runtime.py:142-150`;
+  `mem_cache/kv_cache_configurator.py:202-219`).
+- **`--hicache-size 160`** is a host pool of 160 GB per rank, split full/SWA by device size
+  (`mem_cache/hybrid_cache/hybrid_pool_assembler.py:239-256`). It uses no GPU memory.
+- **SWA ratio** still falls back to 0.8 (`arg_groups/fields/schedule.py:150-162`), with no Muse override. Unified memory
+  is off. The request-cap SWA sizing needs `--disable-radix-cache`, so it doesn't apply (`model_executor/pool_configurator.py:986-1004`).
+- **The fa4 drafter keeps a BF16 KV** (`mem_cache/kv_cache_dtype.py:92-102`), charged in the target cell
+  (`mem_cache/draft_kv_budget.py:14-48`, `speculative/dflash_utils.py:121-134`).
+- **Prefill BCG graphs up to 16384 tokens** are captured at startup (section 2), which adds graph-pool memory.
+- **Multimodal encoders** (MuseSparkForConditionalGeneration; no `--language-only`) are loaded: ~1 GiB [est], not counted
+  before.
+
+**[est] budget (GiB):** 140.4 total - 2.5 context/NCCL - 50.6 experts (Marlin; layout unchanged) - 12.1 dense - 1.5 drafter
+- ~1 encoders - **4-8 graphs** - **20.9 headroom** (0.15 x ~139) - 0.1 mm = **KV pool ≈ 44-48 (central 46)**.
+
+**[est] cell:** 4,096 B (full) + 9,421 B (0.8 x SWA) + 2,560 B (draft: 5 layers x 2 heads x 128 x 2 B, BF16; layer count
+unknown) = **16,077 B per full token** (14.0-17.6 KB for 1-8 draft layers).
+
+**[est] tokens:** 46 GiB / 16,077 B ≈ **3.05 M** (2.9-3.2 M), about 38 conversations of 80.2K. c=32 needs 2.57 M (~84%): fits.
+
+**[est] 7b N_max:** floor((46.0 - 1.2 x 2.57 M x 16,077 B = 46.2 GiB) / 0.844 GiB) = **0** (range 0-2). It was 7-9.
+
+S0 replaces all of these, from:
+- `Post-capture KV sizing: full_layer_tokens=..., swa_layer_tokens=...` and `... KV cache allocated ... #tokens, KV size`
+  (`kv_pool_runtime.py:189-209`);
+- the draft KV line (:210-217);
+- `Load weight end ... avail mem` (`model_executor/model_runner.py:1373-1377`).
+
+*a55ab7d5 analysis below (kept; its paths and line numbers are a55ab7d5):*
+
 Analysis only: no judge run. Paths under `ref/sglang/python/sglang/srt/` are abbreviated `S/`. **[src]** = read from a file at
 a55ab7d5 or from our kernel files. **[est]** = my estimate, with the reason. All sizes in MiB/GiB (1 GiB = 1024 MiB).
 
@@ -475,6 +606,15 @@ Decode graphs only go to bs 32 (7a assumed 512), which gives back maybe ~2 GiB. 
 evicted prefixes to host memory, so eviction costs a reload rather than a full re-prefill. These are estimates; S0's
 startup log replaces them.
 
+**[297e54fd] Re-estimate (2026-11-09): pool ≈ 44–48 GiB (central 46) ≈ 3.05 M tokens, and N_max ≈ 0 (range 0–2), not 7–9.**
+Details are in 7a's [297e54fd] block. Two things drive the drop:
+- the fa4 drafter's KV is BF16 (draft cell 2,560 B instead of 1,280 B at 5 layers);
+- prefill breakable CUDA graphs up to 16384 tokens (graph pool 4–8 GiB, not ~2).
+
+Without the 1.2 margin N_max would be ~8. With HiCache at 160 GB/rank of host memory, evicted prefixes reload instead
+of re-prefilling, so whether the 1.2 margin still fits is a user decision (V0523 section 9). S0's post-capture lines
+replace all of this.
+
 ## 7c. Sliding-window KV ratio (`swa_full_tokens_ratio`): allowed? Not established (2026-10-31)
 Checked: the Official Rules PDF (all sections; §1–16 are legal terms, nothing on patch content or server config), and
 the public `GET /api/v1/serving` rules (the machine-readable Technical Rules; the `/rules` web page is JS-rendered and
@@ -551,7 +691,7 @@ Quotes are exact.
 - **Score:** "We measure throughput (tokens/s per GPU) and interactivity (tokens/s per user) at each load. Your score is
   how far your curve sits above SGLang's, averaged across all loads." Figure label: "your curve over SGLang's, compared
   at SGLang's interactivity". TTFT is not named in the score; the 2x TTFT gate per load (CLAUDE.md) still applies.
-- **Startup:** "Compilation time counts toward the run's time limit" (site text on the runtime). A check has a 35-minute
+- **Startup:** "Compilation time counts toward the run's time limit" (site text on the runtime). A check has a 35-minute (40-minute from 2026-11-09)
   deadline (`check.deadline_min`), so H1's build + pack + self-test (~50-60 s est.) counts against it.
 
 ## Serving rules update (official site, read 2026-11-04)
