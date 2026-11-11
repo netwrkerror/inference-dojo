@@ -42,7 +42,8 @@ Concatenate the per-file blocks in path order. No `git add` was used, so the ind
   - All graphs are captured into **one shared graph pool** and kept alive.
   - They are then replayed **interleaved**: forward order, reverse order, forward order with skewed inputs.
   - So one workspace has to serve every graph, as it does under SGLang's runners.
-- **Startup phase log lines** (user addition 2), and one FA4 compile-timing hook (below).
+- **Startup phase log lines** (user addition 2), and one FA4 compile-timing hook (below). The FA4 hook ships only in
+  `patch_with_s0.diff` (diagnostic check); `patch.diff` (scored) leaves FlashAttention untouched.
 - **Env vars are registered in `srt/environ.py`** (SGLang's env-var convention: verb as the second token). They were
   renamed:
 
@@ -70,7 +71,7 @@ Concatenate the per-file blocks in path order. No `git add` was used, so the ind
 | 2 forward | `srt/layers/muse_spark/muse_spark_fp4_moe.py:649-657` | top of `MuseSpark1xFp4Experts.forward`, before `if self.use_marlin:`: `if muse_spark_h1_moe.owns(self): return experts_forward(...)`. Import at `:34` |
 | 3 skip repack | `srt/layers/muse_spark/muse_spark_nvfp4_moe.py:144-146` | top of `process_weights_after_loading`: return for owned layers. Import at `:9` |
 | env | `srt/environ.py:2032-2038` | the three env vars, in the "Muse Spark" section |
-| log | `kernels/ops/attention/flash_attn/cute/interface.py:80, 1369/1698, 2584/2588` | FA4 compile timing (see below) |
+| log | `kernels/ops/attention/flash_attn/cute/interface.py:80, 1369/1698, 2584/2588` | FA4 compile timing (see below); **only in `patch_with_s0.diff`**, dropped from `patch.diff` (user decision 2026-11-11) |
 
 All logic lives in two new modules: `srt/layers/muse_spark/muse_spark_h1_kernels.py` (CUDA source and repack, 1,373 lines)
 and `srt/layers/muse_spark/muse_spark_h1_moe.py` (core plus SGLang glue, 775 lines). The CUDA source still builds with
