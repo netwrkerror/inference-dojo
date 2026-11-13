@@ -720,7 +720,8 @@ site bundle). Quotes are exact.
   can go upstream)". Accepted at `okc login`; nothing else to file before the track.
 - **Where to ask:** "There is now an unofficial #muse-open-kernel-channel in the SGLang Slack. Participants can use this to
   connect with others and ask questions to maintainers". The organizer questions (FP8 P, memory-pool defaults,
-  server logs, and (added 2026-11-13) "does the serving board keep the best or the latest scored run?") can go there.
+  server logs, (added 2026-11-13) "does the serving board keep the best or the latest scored run?", and
+  "is tokens/s per user measured end to end including TTFT, or from the first token on?") can go there.
 - **Effect on this plan:** every serving hypothesis is now also judged on reviewability. Prefer general mechanisms with
   clear guards and stock fallback, readable names, and small patches. See the H1 cleanup step in 6c.
 
@@ -746,6 +747,14 @@ empty patch.diff); nothing registered or reserved. Copies: `serving/okc_init/RUL
     stock's. Your score is the geometric mean over the loads, so stock scores 1.00." (geometric mean, newly stated)
   - "Your outputs must agree with stock SGLang's, and every request returns exactly the tokens it asks for."
   - Judge image pinned: lmsysorg/sglang@sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f.
+  - **Memory fraction can't usefully be raised (2026-11-13):** the 2 GB peak limit is about +0.01 of
+    `--mem-fraction-static` (0.85 -> 0.86, ~1.4 GB, ~1-2% more KV). That would also eat most of the headroom our own
+    patches need (H1 workspace 114.8 MiB, graph pools, any later buffers). Keep 0.85; free memory instead of asking
+    for more.
+  - **"stock's per-user speed" is not defined further** in RULES.md, the site or the API: RULES.md says only "At each
+    load, your throughput (tokens/s per GPU) at stock's per-user speed on the same node, divided by stock's"; the site
+    says "interactivity (tokens/s per user)" and "compared at SGLang's interactivity". Whether TTFT is inside
+    tokens/s per user is unknown (organizer question). Forecast impact: NOTES.md "Score-definition rework".
   - RULES.md names Marlin routed experts as "the largest share of a decode step from 16 users up".
 - **Answers to the three serving questions (2026-11-13):**
   1. Best vs latest scored run: not stated anywhere (rules, RULES.md, okc help, status JSON). Board rows carry a "Runs"
