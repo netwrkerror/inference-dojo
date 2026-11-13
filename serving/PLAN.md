@@ -616,6 +616,13 @@ of re-prefilling, so whether the 1.2 margin still fits is a user decision (V0523
 replace all of this.
 
 ## 7c. Sliding-window KV ratio (`swa_full_tokens_ratio`): allowed? Not established (2026-10-31)
+**Superseded 2026-11-13:** allowed as a launch flag. RULES.md: "Your build starts with the judge's flags ... Add, change
+or drop them in `flags`, or with `--flag` on check and submit. The ones `flags` lists as fixed can't be changed."
+`--swa-full-tokens-ratio` is neither fixed nor on the refused list (serving/okc_init/flags). No patch to the default is
+needed. **User decision 2026-11-13:** no flag changes before H1 is scored; then a separate written experiment
+(candidate flags, what each changes, a general non-benchmark reason for the value, memory freed, whether it re-enables
+partial duplication), brought to the user before any run. Memory limit applies (see section "okc serve init").
+
 Checked: the Official Rules PDF (all sections; §1–16 are legal terms, nothing on patch content or server config), and
 the public `GET /api/v1/serving` rules (the machine-readable Technical Rules; the `/rules` web page is JS-rendered and
 unreadable here). Relevant quotes from `GET /serving` `rules.summary`:
@@ -716,3 +723,35 @@ site bundle). Quotes are exact.
   server logs, and (added 2026-11-13) "does the serving board keep the best or the latest scored run?") can go there.
 - **Effect on this plan:** every serving hypothesis is now also judged on reviewability. Prefer general mechanisms with
   clear guards and stock fallback, readable names, and small patches. See the H1 cleanup step in 6c.
+
+## okc serve init on 297e54fd (run 2026-11-13, okc 0.8.3)
+Run in a fresh scratch dir; it only fetched files (SGLang 297e54fd105e on local branch `my-patch`, RULES.md, flags,
+empty patch.diff); nothing registered or reserved. Copies: `serving/okc_init/RULES.md`, `serving/okc_init/flags`.
+- **Editable flags (judge defaults):** --tp-size 8, --ep-size 8, --moe-runner-backend marlin, --mem-fraction-static
+  0.85, --speculative-algorithm DFLASH, --speculative-num-draft-tokens 8, --speculative-draft-attention-backend fa4,
+  --mm-feature-transport cpu, --enable-hierarchical-cache, --hicache-size 160, --chunked-prefill-size 16384,
+  --random-seed 1234.
+- **Fixed ("Always set, and can't be changed"):** --model-path meta-models/Muse-Spark-Open-816B-A42B-NVFP4,
+  --speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2, --quantization modelopt_fp4, --context-length 131072,
+  --enable-cache-report, --incremental-streaming-output, --max-running-requests 32, --cuda-graph-max-bs-decode 32.
+- **Refused (422 before a run, uses nothing):** the precision / model / truncation / external-state / judge-set lists
+  (full list in `okc_init/flags`).
+- **New facts in RULES.md:**
+  - "Your build can use at most 2 GB more GPU memory per GPU than stock, at peak. Raising `--mem-fraction-static`
+    counts: each 0.01 is about 1.4 GB."
+  - "A run whose server crashes does [use a run], including on a flag SGLang doesn't know. A run that fails for our
+    infrastructure's reasons doesn't."
+  - "A check run takes about 25 minutes at 16 users" (excluding queue).
+  - Score: "At each load, your throughput (tokens/s per GPU) at stock's per-user speed on the same node, divided by
+    stock's. Your score is the geometric mean over the loads, so stock scores 1.00." (geometric mean, newly stated)
+  - "Your outputs must agree with stock SGLang's, and every request returns exactly the tokens it asks for."
+  - Judge image pinned: lmsysorg/sglang@sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f.
+  - RULES.md names Marlin routed experts as "the largest share of a decode step from 16 users up".
+- **Answers to the three serving questions (2026-11-13):**
+  1. Best vs latest scored run: not stated anywhere (rules, RULES.md, okc help, status JSON). Board rows carry a "Runs"
+     count. Still an organizer question; plan as if the latest counts.
+  2. Server logs: `okc serve status <job> --log` returns "the server's whole startup log (up to the first request)".
+     Nothing after the first request is promised, so S0's in-run counters may not come back. If they don't, the
+     deciding number for H1 is the H1 diagnostic's score vs the S0 check at 16 users (user, 2026-11-13).
+  3. `swa_full_tokens_ratio`: allowed as a launch flag (see 7c); deferred until after H1 is scored.
+
