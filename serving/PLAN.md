@@ -712,7 +712,7 @@ site bundle). Quotes are exact.
 - **Terms:** "By submitting, you license what you submit under the Apache License 2.0 (SGLang's license, so the best work
   can go upstream)". Accepted at `okc login`; nothing else to file before the track.
 - **Where to ask:** "There is now an unofficial #muse-open-kernel-channel in the SGLang Slack. Participants can use this to
-  connect with others and ask questions to maintainers". The three organizer questions (FP8 P, memory-pool defaults,
-  server logs) can go there.
+  connect with others and ask questions to maintainers". The organizer questions (FP8 P, memory-pool defaults,
+  server logs, and (added 2026-11-13) "does the serving board keep the best or the latest scored run?") can go there.
 - **Effect on this plan:** every serving hypothesis is now also judged on reviewability. Prefer general mechanisms with
   clear guards and stock fallback, readable names, and small patches. See the H1 cleanup step in 6c.
