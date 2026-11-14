@@ -1,6 +1,8 @@
 # Flag experiment draft: `--swa-full-tokens-ratio` (drafted 2026-11-13, nothing run)
 
-Status: draft for the user, to be decided together with H1's scored result (job feb5fa571b814d4f).
+Status: **ON HOLD (user, 2026-11-13).** Out-of-window freeing may have been disabled on purpose to keep prefix-cache reuse
+working (cache hit ~92%), so turning it on could raise TTFT. Nothing runs until the maintainers answer (user is asking
+in the SGLang Slack). Version (b) is dropped: not worth a scored day for ~25% of the prefill loss.
 Paths are under `ref/sglang-v0523/python/sglang/srt/`. Measured numbers come from the S0 scored run e8845bb7f401493f (rank 0 startup log).
 
 ## 1. What the flag changes
