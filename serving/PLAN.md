@@ -764,3 +764,19 @@ empty patch.diff); nothing registered or reserved. Copies: `serving/okc_init/RUL
      deciding number for H1 is the H1 diagnostic's score vs the S0 check at 16 users (user, 2026-11-13).
   3. `swa_full_tokens_ratio`: allowed as a launch flag (see 7c); deferred until after H1 is scored.
 
+
+## Maintainer answers (SGLang Slack #muse-open-kernel-channel, Justin Wang; recorded 2026-11-16)
+1. **Out-of-window SWA slot freeing** (our question, Fri Nov 13): "Is that intentional ... Would turning it back on be
+   safe for correctness and cache hits?" Answer (Sat Nov 14): **"Turning it back on is fine!"** -> the flag experiment
+   is unblocked (serving/FLAG_EXPERIMENT.md). Muse's `False` override in `arg_groups/muse_spark_hook.py:24` may be dropped.
+2. **Precision** (another participant's questions):
+   - FP16 accumulation of QK^T and P.V inside attention (kernel-track rules allowed it): **no** for serving.
+   - Split-K / split-KV partial sums held in BF16/FP16 before an FP32 combine: **no**. Keep FP32 where stock uses FP32.
+   - exp2 computed another way (polynomial on FMA units) with max relative error <= ex2.approx for every input: **yes**.
+3. **Verify width** (another participant): widening a verify step to 16 or 32 tokens when the width follows only the
+   request's own match length or the drafter's scores: OK (earlier answer, quoted). Verifying only the first k < 8
+   drafted tokens when the drafter's own scores for that request say the tail is unlikely to be accepted (never the
+   load or workload): **yes**. Stock already does this for DSpark (ragged verify / `cutoff_verify_lens`).
+4. **Judge client:** decoding is **greedy**; the client calls **/generate** (not /v1/chat/completions).
+Still open: best vs latest scored run (withdraw wording suggests best), log after the first request, TTFT inside
+tokens/s per user (judge JSON suggests end to end), FP8 P (treat as no; FP16 accumulation was a no).
